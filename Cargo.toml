@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = ["j2534-spec", ".", "tray", "android/client/native"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+
+[package]
+name = "vcibridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SAE J2534-1/J2534-2 pass-thru driver and connection manager for Autel AP200/AP2500 and Topdon TopScan (Windows/macOS/Linux/Android)"
+
+[lib]
+name = "vcibridge"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "vcibridge-probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "vcibridge-manager"
+path = "src/bin/manager.rs"
+
+[features]
+default = []
+# Build the simulated bench-ECU backend into the DLL (development/testing).
+mock-backend = []
+
+[dependencies]
+j2534-spec = { path = "j2534-spec" }
+serial2 = "0.2"
+libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+# The Android session protocol codec (Apache-2.0), shared with the client.
+passthru-client = { path = "android/client/native" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# JNI glue for the Android app (src/android.rs).
+jni = { version = "0.21", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Time"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+# Never let a panic unwind across the C ABI into a third-party diagnostic app.
+panic = "unwind"

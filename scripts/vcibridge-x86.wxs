@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="VCI Bridge J2534 Pass-Through Driver (32-bit x86)"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="VCI Bridge (open source)"
+           UpgradeCode="7B4C9E12-3D8A-4A56-9E21-102938475601">
+    <Package InstallerVersion="200"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Comments="SAE J2534-1 / J2534-2 Pass-Through Driver and tray app for Bluetooth VCIs (Autel AP200, Autel AP2500, Topdon TopScan) (32-bit x86)" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of VCI Bridge J2534 Driver is already installed." />
+
+    <Icon Id="VciBridgeIcon.ico" SourceFile="scripts/vcibridge.ico" />
+    <Property Id="ARPPRODUCTICON" Value="VciBridgeIcon.ico" />
+
+    <Media Id="1" Cabinet="vcibridge_x86.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLDIR" Name="VCI Bridge J2534">
+          <Component Id="CompDriverX86" Guid="A1029384-1111-4B22-8C33-000000000001">
+            <File Id="FileDllX86" Name="vcibridge.dll" Source="dist/windows/x86/vcibridge.dll" KeyPath="yes" />
+            <File Id="FileMgrX86" Name="vcibridge-manager.exe" Source="dist/windows/x86/vcibridge-manager.exe" />
+            <File Id="FileTrayX86" Name="vcibridge-tray.exe" Source="dist/windows/x86/vcibridge-tray.exe" />
+            <File Id="FilePrbX86" Name="vcibridge-probe.exe" Source="dist/windows/x86/vcibridge-probe.exe" />
+            <File Id="FileDocX86" Name="windows-install.md" Source="dist/windows/windows-install.md" />
+
+            <RegistryKey Root="HKLM" Key="Software\PassThruSupport.04.04\VCI Bridge">
+              <RegistryValue Type="string" Name="Name" Value="VCI Bridge" />
+              <RegistryValue Type="string" Name="Vendor" Value="VCI Bridge (unofficial)" />
+              <RegistryValue Type="string" Name="FunctionLibrary" Value="[INSTALLDIR]vcibridge.dll" />
+              <RegistryValue Type="string" Name="ConfigApplication" Value="[INSTALLDIR]vcibridge-manager.exe" />
+              <RegistryValue Type="integer" Name="DeviceId" Value="0" />
+              <RegistryValue Type="integer" Name="CAN" Value="1" />
+              <RegistryValue Type="integer" Name="CAN_PS" Value="1" />
+              <RegistryValue Type="integer" Name="ISO15765" Value="1" />
+              <RegistryValue Type="integer" Name="ISO15765_PS" Value="1" />
+              <RegistryValue Type="integer" Name="SW_CAN_PS" Value="1" />
+              <RegistryValue Type="integer" Name="SW_ISO15765_PS" Value="1" />
+              <RegistryValue Type="integer" Name="FT_CAN_PS" Value="1" />
+              <RegistryValue Type="integer" Name="FT_ISO15765_PS" Value="1" />
+              <RegistryValue Type="integer" Name="FD_CAN_PS" Value="1" />
+              <RegistryValue Type="integer" Name="FD_ISO15765_PS" Value="1" />
+              <RegistryValue Type="integer" Name="ISO9141" Value="1" />
+              <RegistryValue Type="integer" Name="ISO9141_PS" Value="1" />
+              <RegistryValue Type="integer" Name="ISO9141_CH1" Value="1" />
+              <RegistryValue Type="integer" Name="ISO9141_CH2" Value="1" />
+              <RegistryValue Type="integer" Name="ISO9141_CH3" Value="1" />
+              <RegistryValue Type="integer" Name="ISO14230" Value="1" />
+              <RegistryValue Type="integer" Name="ISO14230_PS" Value="1" />
+              <RegistryValue Type="integer" Name="ISO14230_CH1" Value="1" />
+              <RegistryValue Type="integer" Name="ISO14230_CH2" Value="1" />
+              <RegistryValue Type="integer" Name="ISO14230_CH3" Value="1" />
+              <RegistryValue Type="integer" Name="J1850VPW" Value="1" />
+              <RegistryValue Type="integer" Name="J1850VPW_PS" Value="1" />
+              <RegistryValue Type="integer" Name="J1850PWM" Value="1" />
+              <RegistryValue Type="integer" Name="J1850PWM_PS" Value="1" />
+              <RegistryValue Type="integer" Name="SCI_A_Engine" Value="0" />
+              <RegistryValue Type="integer" Name="SCI_A_Engine2" Value="0" />
+            </RegistryKey>
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="VCI Bridge J2534">
+          <Component Id="CompStartMenuX86" Guid="A1029384-1111-4B22-8C33-000000000002">
+            <Shortcut Id="StartMenuShortcutX86"
+                      Name="VCI Bridge"
+                      Description="VCI Bridge tray (J2534 connection manager)"
+                      Target="[INSTALLDIR]vcibridge-tray.exe"
+                      Arguments="--show"
+                      WorkingDirectory="INSTALLDIR"
+                      Icon="VciBridgeIcon.ico" />
+            <RemoveFolder Id="CleanupStartMenuX86" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\VciBridge" Name="installed_x86" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="DesktopFolder" Name="Desktop">
+        <Component Id="CompDesktopX86" Guid="A1029384-1111-4B22-8C33-000000000004">
+          <Shortcut Id="DesktopShortcutX86"
+                    Name="VCI Bridge J2534"
+                    Description="VCI Bridge tray (J2534 connection manager)"
+                    Target="[INSTALLDIR]vcibridge-tray.exe"
+                    Arguments="--show"
+                    WorkingDirectory="INSTALLDIR"
+                    Icon="VciBridgeIcon.ico" />
+          <RegistryValue Root="HKCU" Key="Software\VciBridge" Name="desktop_x86" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <CustomAction Id="StopRunningManagerX86"
+                  FileKey="FileMgrX86"
+                  ExeCommand="--stop-running"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="PostInstallCheckX86"
+                  FileKey="FileMgrX86"
+                  ExeCommand="--post-install"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopRunningManagerX86" After="CostFinalize" />
+      <Custom Action="PostInstallCheckX86" After="InstallFinalize">NOT REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
+
+    <Feature Id="DefaultFeature" Title="VCI Bridge J2534 Driver (x86)" Level="1">
+      <ComponentRef Id="CompDriverX86" />
+      <ComponentRef Id="CompStartMenuX86" />
+      <ComponentRef Id="CompDesktopX86" />
+    </Feature>
+  </Product>
+</Wix>

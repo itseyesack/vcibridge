@@ -1,0 +1,19 @@
+[package]
+name = "passthru-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version.workspace = true
+description = "Android pass-thru session client: the J2534 C API over a session socket"
+publish = false
+
+[lib]
+# The Android library is libpassthru.so, the name J2534 hosts dlopen.
+name = "passthru"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# The exported C API (PassThruOpen ...). Off by default so implementers can
+# use the wire codec without clashing with their own PassThru* exports.
+c-api = []

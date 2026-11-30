@@ -1,0 +1,34 @@
+# Build outputs & distributions
+/target/
+/dist/
+/Icon/
+__pycache__/
+
+# OS & Editor metadata
+.DS_Store
+*.swp
+*~
+
+# Temporary captures & bugreports
+bugreport-*.zip
+*.err
+
+# Machine-specific cargo config (see .cargo/config.toml.example)
+.cargo/config.toml
+
+# Android Gradle build outputs & compiled native libs
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/local.properties
+android/app/build/
+android/app/src/main/jniLibs/
+android/spec/build/
+android/client/build/
+android/client/src/main/jniLibs/
+
+# Captures must never be committed (device serials, paired-phone MACs)
+capture/
+*.btsnoop
+*.log

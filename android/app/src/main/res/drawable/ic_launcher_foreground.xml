@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VCI Bridge emblem: J1962 OBD-II trapezoid connector + concentric wireless bridge arcs (matches assets/vcibridge.svg). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Maps the 512x512 master SVG artwork cleanly into the 66dp circular adaptive-icon safe zone. -->
+    <group
+        android:translateX="14.32"
+        android:translateY="14.32"
+        android:scaleX="0.155"
+        android:scaleY="0.155">
+
+        <!-- Outer blue wireless bridge arc -->
+        <path
+            android:pathData="M 185.1 134.6 A 102 102 0 0 1 326.9 134.6"
+            android:strokeWidth="21"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="185.1"
+                    android:startY="120"
+                    android:endX="326.9"
+                    android:endY="120">
+                    <item android:offset="0.0" android:color="#FF2B79F7" />
+                    <item android:offset="0.5" android:color="#FF76B5FF" />
+                    <item android:offset="1.0" android:color="#FF2B79F7" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Inner teal-emerald wireless bridge arc -->
+        <path
+            android:pathData="M 219.4 164.3 A 57 57 0 0 1 292.6 164.3"
+            android:strokeWidth="21"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="219.4"
+                    android:startY="155"
+                    android:endX="292.6"
+                    android:endY="155">
+                    <item android:offset="0.0" android:color="#FF2DD4BF" />
+                    <item android:offset="0.5" android:color="#FF5EEAD4" />
+                    <item android:offset="1.0" android:color="#FF2DD4BF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Live link core node -->
+        <path android:pathData="M 256,192.5 A 15.5,15.5 0 1,0 256,223.5 A 15.5,15.5 0 1,0 256,192.5 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="radial"
+                    android:centerX="253.5"
+                    android:centerY="203.35"
+                    android:gradientRadius="20.15">
+                    <item android:offset="0.0" android:color="#FFA7F3D0" />
+                    <item android:offset="0.45" android:color="#FF34D399" />
+                    <item android:offset="1.0" android:color="#FF059669" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Soft drop shadow under OBD-II connector -->
+        <path
+            android:fillColor="#48000000"
+            android:pathData="M 134 256 L 378 256 Q 408 256 401 286 L 380 388 Q 374 416 344 416 L 168 416 Q 138 416 132 388 L 111 286 Q 104 256 134 256 Z" />
+
+        <!-- Outer machined J1962 trapezoid housing -->
+        <path android:pathData="M 134 246 L 378 246 Q 408 246 401 276 L 380 378 Q 374 406 344 406 L 168 406 Q 138 406 132 378 L 111 276 Q 104 246 134 246 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="246"
+                    android:endX="256"
+                    android:endY="406">
+                    <item android:offset="0.0" android:color="#FFF7FAFE" />
+                    <item android:offset="0.48" android:color="#FFDCE4F0" />
+                    <item android:offset="1.0" android:color="#FFAAB8CB" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Crisp top machined specular highlight -->
+        <path
+            android:pathData="M 136 249 L 376 249"
+            android:strokeColor="#D9FFFFFF"
+            android:strokeWidth="3"
+            android:strokeLineCap="round" />
+
+        <!-- Inner recessed socket cavity with chamfered bezel -->
+        <path
+            android:pathData="M 146 267 L 366 267 Q 383 267 379 284 L 361 368 Q 357 385 339 385 L 173 385 Q 155 385 151 368 L 133 284 Q 129 267 146 267 Z"
+            android:strokeWidth="3">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="267"
+                    android:endX="256"
+                    android:endY="385">
+                    <item android:offset="0.0" android:color="#FF06090F" />
+                    <item android:offset="0.6" android:color="#FF0E1522" />
+                    <item android:offset="1.0" android:color="#FF172235" />
+                </gradient>
+            </aapt:attr>
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="267"
+                    android:endX="256"
+                    android:endY="385">
+                    <item android:offset="0.0" android:color="#A664748B" />
+                    <item android:offset="0.6" android:color="#59334155" />
+                    <item android:offset="1.0" android:color="#8CFFFFFF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Central J1962 alignment divider rib & polarization key -->
+        <path
+            android:fillColor="#FF233148"
+            android:pathData="M 160,322 H 352 A 4,4 0 0 1 356,326 A 4,4 0 0 1 352,330 H 160 A 4,4 0 0 1 156,326 A 4,4 0 0 1 160,322 Z" />
+        <path
+            android:fillColor="#FF324461"
+            android:pathData="M 239,317 H 273 A 5,5 0 0 1 278,322 V 330 A 5,5 0 0 1 273,335 H 239 A 5,5 0 0 1 234,330 V 322 A 5,5 0 0 1 239,317 Z" />
+        <path
+            android:pathData="M 239,320 L 273,320"
+            android:strokeColor="#8C647AA0"
+            android:strokeWidth="2"
+            android:strokeLineCap="round" />
+
+        <!-- Top row silver pins (outer 4) -->
+        <path android:pathData="M 173.5,284 H 178.5 A 5.5,5.5 0 0 1 184,289.5 V 306.5 A 5.5,5.5 0 0 1 178.5,312 H 173.5 A 5.5,5.5 0 0 1 168,306.5 V 289.5 A 5.5,5.5 0 0 1 173.5,284 Z M 205.5,284 H 210.5 A 5.5,5.5 0 0 1 216,289.5 V 306.5 A 5.5,5.5 0 0 1 210.5,312 H 205.5 A 5.5,5.5 0 0 1 200,306.5 V 289.5 A 5.5,5.5 0 0 1 205.5,284 Z M 301.5,284 H 306.5 A 5.5,5.5 0 0 1 312,289.5 V 306.5 A 5.5,5.5 0 0 1 306.5,312 H 301.5 A 5.5,5.5 0 0 1 296,306.5 V 289.5 A 5.5,5.5 0 0 1 301.5,284 Z M 333.5,284 H 338.5 A 5.5,5.5 0 0 1 344,289.5 V 306.5 A 5.5,5.5 0 0 1 338.5,312 H 333.5 A 5.5,5.5 0 0 1 328,306.5 V 289.5 A 5.5,5.5 0 0 1 333.5,284 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="284"
+                    android:endX="256"
+                    android:endY="312">
+                    <item android:offset="0.0" android:color="#FFE2E8F0" />
+                    <item android:offset="1.0" android:color="#FF8A99AE" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Top row center pair (electric blue) -->
+        <path android:pathData="M 237.5,284 H 242.5 A 5.5,5.5 0 0 1 248,289.5 V 306.5 A 5.5,5.5 0 0 1 242.5,312 H 237.5 A 5.5,5.5 0 0 1 232,306.5 V 289.5 A 5.5,5.5 0 0 1 237.5,284 Z M 269.5,284 H 274.5 A 5.5,5.5 0 0 1 280,289.5 V 306.5 A 5.5,5.5 0 0 1 274.5,312 H 269.5 A 5.5,5.5 0 0 1 264,306.5 V 289.5 A 5.5,5.5 0 0 1 269.5,284 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="284"
+                    android:endX="256"
+                    android:endY="312">
+                    <item android:offset="0.0" android:color="#FF85BEFF" />
+                    <item android:offset="1.0" android:color="#FF2B79F7" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Bottom row silver pins (outer 4) -->
+        <path android:pathData="M 173.5,340 H 178.5 A 5.5,5.5 0 0 1 184,345.5 V 362.5 A 5.5,5.5 0 0 1 178.5,368 H 173.5 A 5.5,5.5 0 0 1 168,362.5 V 345.5 A 5.5,5.5 0 0 1 173.5,340 Z M 205.5,340 H 210.5 A 5.5,5.5 0 0 1 216,345.5 V 362.5 A 5.5,5.5 0 0 1 210.5,368 H 205.5 A 5.5,5.5 0 0 1 200,362.5 V 345.5 A 5.5,5.5 0 0 1 205.5,340 Z M 301.5,340 H 306.5 A 5.5,5.5 0 0 1 312,345.5 V 362.5 A 5.5,5.5 0 0 1 306.5,368 H 301.5 A 5.5,5.5 0 0 1 296,362.5 V 345.5 A 5.5,5.5 0 0 1 301.5,340 Z M 333.5,340 H 338.5 A 5.5,5.5 0 0 1 344,345.5 V 362.5 A 5.5,5.5 0 0 1 338.5,368 H 333.5 A 5.5,5.5 0 0 1 328,362.5 V 345.5 A 5.5,5.5 0 0 1 333.5,340 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="340"
+                    android:endX="256"
+                    android:endY="368">
+                    <item android:offset="0.0" android:color="#FFE2E8F0" />
+                    <item android:offset="1.0" android:color="#FF8A99AE" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Bottom row center pair (emerald green) -->
+        <path android:pathData="M 237.5,340 H 242.5 A 5.5,5.5 0 0 1 248,345.5 V 362.5 A 5.5,5.5 0 0 1 242.5,368 H 237.5 A 5.5,5.5 0 0 1 232,362.5 V 345.5 A 5.5,5.5 0 0 1 237.5,340 Z M 269.5,340 H 274.5 A 5.5,5.5 0 0 1 280,345.5 V 362.5 A 5.5,5.5 0 0 1 274.5,368 H 269.5 A 5.5,5.5 0 0 1 264,362.5 V 345.5 A 5.5,5.5 0 0 1 269.5,340 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="256"
+                    android:startY="340"
+                    android:endX="256"
+                    android:endY="368">
+                    <item android:offset="0.0" android:color="#FF6EE7B7" />
+                    <item android:offset="1.0" android:color="#FF10B981" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

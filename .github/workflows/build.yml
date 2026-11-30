@@ -1,0 +1,203 @@
+name: Build & Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cmd: cargo test -p vcibridge -p j2534-spec -p passthru-client
+          - os: macos-latest
+            cmd: cargo test --workspace
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.cmd }}
+
+  windows:
+    name: Windows (x64 + x86 MSI & Zip)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-pc-windows-gnu,i686-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install MinGW-w64 & wixl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 wixl zip
+      - name: Build Windows packages
+        run: ./scripts/package_windows.sh
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/VCI-Bridge-*-x64.msi
+            dist/VCI-Bridge-*-x86.msi
+            dist/VCI-Bridge-*-windows.zip
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS bundle
+        run: ./scripts/package_macos.sh --target ${{ matrix.target }}
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/VCI-Bridge-*-macos-${{ matrix.arch }}.zip
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            linker_pkg: ""
+            linker_env: ""
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            linker_pkg: gcc-aarch64-linux-gnu
+            linker_env: aarch64-linux-gnu-gcc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross-linker
+        if: matrix.linker_pkg != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.linker_pkg }}
+      - name: Build & package Linux release
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker_env }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          cargo build --release --target ${{ matrix.target }} -p vcibridge --lib --bin vcibridge-manager --bin vcibridge-probe
+          STAGE="dist/VCI-Bridge-${VERSION}-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE" dist
+          cp "target/${{ matrix.target }}/release/libvcibridge.so" \
+             "target/${{ matrix.target }}/release/vcibridge-manager" \
+             "target/${{ matrix.target }}/release/vcibridge-probe" \
+             LICENSE README.md "$STAGE/"
+          tar -C dist -czf "dist/VCI-Bridge-${VERSION}-linux-${{ matrix.arch }}.tar.gz" "VCI-Bridge-${VERSION}-linux-${{ matrix.arch }}"
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/VCI-Bridge-*-linux-${{ matrix.arch }}.tar.gz
+
+  android:
+    name: Android (APK + Client SDK AAR)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/**/gradle-wrapper.properties
+      - uses: android-actions/setup-android@v4
+      - name: Install Android SDK 37 & NDK 29
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.13113456"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Decode Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/release.jks
+          fi
+      - name: Build Android App & Client SDK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x android/gradlew scripts/build_android.sh
+          (cd android && ./gradlew :app:assembleDebug :app:assembleRelease :client:assembleRelease --no-daemon)
+      - name: Stage & check Android outputs
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p dist/android-out
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/android-out/VCI-Bridge-${VERSION}-android-debug.apk"
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "dist/android-out/VCI-Bridge-${VERSION}-android.apk"
+          fi
+          cp android/client/build/outputs/aar/client-release.aar "dist/android-out/passthru-client-${VERSION}.aar"
+          ls -la dist/android-out
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-packages
+          path: dist/android-out/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, windows, macos, linux, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

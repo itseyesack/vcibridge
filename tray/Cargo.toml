@@ -1,0 +1,31 @@
+[package]
+name = "vcibridge-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VCI Bridge tray app: native (egui) flyout + tray menu for vcibridge-manager"
+publish = false
+
+# A separate workspace member so the GUI dependencies never reach the J2534
+# DLL crate. Build: cargo build -p vcibridge-tray [--release --target ...]
+[[bin]]
+name = "vcibridge-tray"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+tray-icon = "0.26"
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same winit eframe uses; only for the accessory activation policy.
+winit = "0.30"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSBundle", "NSError"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotificationTrigger"] }
+block2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.7"

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android pass-thru implementer description (android/spec/PROTOCOL.md, draft v1). -->
+<passthru specVersion="1" vendor="VCI Bridge" api="04.04"
+    protocols="CAN,CAN_PS,ISO15765,ISO15765_PS,SW_CAN_PS,SW_ISO15765_PS,FT_CAN_PS,FT_ISO15765_PS,FD_CAN_PS,FD_ISO15765_PS,ISO9141,ISO9141_PS,ISO14230,ISO14230_PS,J1850VPW,J1850VPW_PS,J1850PWM,J1850PWM_PS" />

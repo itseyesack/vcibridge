@@ -1,0 +1,8 @@
+# Copy to .cargo/config.toml if your macOS Command Line Tools linker chokes
+# while building (e.g. "tapi error: malformed file" from .tbd files in a
+# newer beta SDK). Pinning SDKROOT to an older installed SDK avoids it:
+#
+# [env]
+# SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+#
+# Check `ls /Library/Developer/CommandLineTools/SDKs/` for what you have.

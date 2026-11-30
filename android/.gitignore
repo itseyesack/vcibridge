@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.iml
+# Built by scripts/build_android.sh during the Gradle build
+app/src/main/jniLibs/
+client/src/main/jniLibs/
+
+# Release signing keystores (never commit)
+*.jks
+*.keystore

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome VCI Bridge emblem for Android 13+ themed icons (matches assets/vcibridge.svg). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:translateX="14.32"
+        android:translateY="14.32"
+        android:scaleX="0.155"
+        android:scaleY="0.155">
+
+        <!-- Concentric wireless bridge arcs -->
+        <path
+            android:pathData="M 185.1 134.6 A 102 102 0 0 1 326.9 134.6"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="22"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M 219.4 164.3 A 57 57 0 0 1 292.6 164.3"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="22"
+            android:strokeLineCap="round" />
+
+        <!-- Live link core node -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M 256,192.5 A 15.5,15.5 0 1,0 256,223.5 A 15.5,15.5 0 1,0 256,192.5 Z" />
+
+        <!-- J1962 OBD-II trapezoid with recessed cavity cutout -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M 134 246 L 378 246 Q 408 246 401 276 L 380 378 Q 374 406 344 406 L 168 406 Q 138 406 132 378 L 111 276 Q 104 246 134 246 Z M 148 269 L 364 269 Q 380 269 376 285 L 359 366 Q 355 383 338 383 L 174 383 Q 157 383 153 366 L 136 285 Q 132 269 148 269 Z" />
+
+        <!-- Dual-row bold pin array (4x2 for crisp monochrome legibility at small sizes) -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M 183,287 H 193 A 6,6 0 0 1 199,293 V 311 A 6,6 0 0 1 193,317 H 183 A 6,6 0 0 1 177,311 V 293 A 6,6 0 0 1 183,287 Z M 229,287 H 239 A 6,6 0 0 1 245,293 V 311 A 6,6 0 0 1 239,317 H 229 A 6,6 0 0 1 223,311 V 293 A 6,6 0 0 1 229,287 Z M 273,287 H 283 A 6,6 0 0 1 289,293 V 311 A 6,6 0 0 1 283,317 H 273 A 6,6 0 0 1 267,311 V 293 A 6,6 0 0 1 273,287 Z M 319,287 H 329 A 6,6 0 0 1 335,293 V 311 A 6,6 0 0 1 329,317 H 319 A 6,6 0 0 1 313,311 V 293 A 6,6 0 0 1 319,287 Z M 183,335 H 193 A 6,6 0 0 1 199,341 V 359 A 6,6 0 0 1 193,365 H 183 A 6,6 0 0 1 177,359 V 341 A 6,6 0 0 1 183,335 Z M 229,335 H 239 A 6,6 0 0 1 245,341 V 359 A 6,6 0 0 1 239,365 H 229 A 6,6 0 0 1 223,359 V 341 A 6,6 0 0 1 229,335 Z M 273,335 H 283 A 6,6 0 0 1 289,341 V 359 A 6,6 0 0 1 283,365 H 273 A 6,6 0 0 1 267,359 V 341 A 6,6 0 0 1 273,335 Z M 319,335 H 329 A 6,6 0 0 1 335,341 V 359 A 6,6 0 0 1 329,365 H 319 A 6,6 0 0 1 313,359 V 341 A 6,6 0 0 1 319,335 Z" />
+    </group>
+</vector>

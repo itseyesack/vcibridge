@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="VCI Bridge">
+  <defs>
+    <!-- Tile background: deep automotive instrument slate -->
+    <linearGradient id="bgGrad" x1="0.18" y1="0" x2="0.82" y2="1">
+      <stop offset="0%" stop-color="#1E293C"/>
+      <stop offset="50%" stop-color="#111824"/>
+      <stop offset="100%" stop-color="#080B11"/>
+    </linearGradient>
+
+    <!-- Cool cobalt glow behind the wireless bridge arcs -->
+    <radialGradient id="blueGlow" cx="50%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#2B79F7" stop-opacity="0.38"/>
+      <stop offset="52%" stop-color="#2B79F7" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#2B79F7" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle emerald ambient glow echoing live diagnostic link -->
+    <radialGradient id="greenGlow" cx="50%" cy="66%" r="38%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp edge highlight for the icon tile -->
+    <linearGradient id="tileRim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#94A3B8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <!-- Outer wireless arc: electric blue -->
+    <linearGradient id="arcOuter" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#2B79F7"/>
+      <stop offset="50%" stop-color="#76B5FF"/>
+      <stop offset="100%" stop-color="#2B79F7"/>
+    </linearGradient>
+
+    <!-- Inner wireless arc: teal to emerald -->
+    <linearGradient id="arcInner" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="50%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+
+    <!-- Link core node gradient -->
+    <radialGradient id="nodeGrad" cx="42%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#A7F3D0"/>
+      <stop offset="45%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </radialGradient>
+
+    <!-- Machined silver-slate OBD-II housing -->
+    <linearGradient id="housingGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#F7FAFE"/>
+      <stop offset="48%" stop-color="#DCE4F0"/>
+      <stop offset="100%" stop-color="#AAB8CB"/>
+    </linearGradient>
+
+    <!-- Recessed bevel rim around socket opening -->
+    <linearGradient id="socketBevel" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#64748B" stop-opacity="0.65"/>
+      <stop offset="60%" stop-color="#334155" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Recessed J1962 socket cavity -->
+    <linearGradient id="cavityGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#06090F"/>
+      <stop offset="60%" stop-color="#0E1522"/>
+      <stop offset="100%" stop-color="#172235"/>
+    </linearGradient>
+
+    <!-- Active blue pin -->
+    <linearGradient id="pinBlue" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#85BEFF"/>
+      <stop offset="100%" stop-color="#2B79F7"/>
+    </linearGradient>
+
+    <!-- Active green pin -->
+    <linearGradient id="pinGreen" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- Metallic pin -->
+    <linearGradient id="pinSilver" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#8A99AE"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow under the connector -->
+    <filter id="dropShadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Subtle luminous halo for wireless arcs & core -->
+    <filter id="signalGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="5.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="tileClip">
+      <rect x="0" y="0" width="512" height="512" rx="114" ry="114"/>
+    </clipPath>
+  </defs>
+
+  <!-- Background tile -->
+  <g clip-path="url(#tileClip)">
+    <rect x="0" y="0" width="512" height="512" fill="url(#bgGrad)"/>
+    <rect x="0" y="0" width="512" height="512" fill="url(#blueGlow)"/>
+    <rect x="0" y="0" width="512" height="512" fill="url(#greenGlow)"/>
+    <rect x="2" y="2" width="508" height="508" rx="112" ry="112" fill="none" stroke="url(#tileRim)" stroke-width="3"/>
+  </g>
+
+  <!-- Concentric wireless bridge signal centered on the live link node (256, 208) -->
+  <g id="bridge-signal" filter="url(#signalGlow)">
+    <!-- Outer blue bridge arc: center (256, 208), r=102, sweep -134° to -46° -->
+    <path d="M 185.1 134.6 A 102 102 0 0 1 326.9 134.6"
+          fill="none" stroke="url(#arcOuter)" stroke-width="21" stroke-linecap="round"/>
+    <!-- Inner teal-emerald bridge arc: center (256, 208), r=57, sweep -130° to -50° -->
+    <path d="M 219.4 164.3 A 57 57 0 0 1 292.6 164.3"
+          fill="none" stroke="url(#arcInner)" stroke-width="21" stroke-linecap="round"/>
+    <!-- Live link core node -->
+    <circle cx="256" cy="208" r="15.5" fill="url(#nodeGrad)"/>
+  </g>
+
+  <!-- J1962 OBD-II trapezoid connector -->
+  <g id="obd-connector" filter="url(#dropShadow)">
+    <!-- Outer machined trapezoid housing:
+         clean ~11° J1962 taper, top ~ (108..404) at y=246, bottom ~ (136..376) at y=406 -->
+    <path d="M 134 246
+             L 378 246
+             Q 408 246 401 276
+             L 380 378
+             Q 374 406 344 406
+             L 168 406
+             Q 138 406 132 378
+             L 111 276
+             Q 104 246 134 246 Z"
+          fill="url(#housingGrad)"/>
+
+    <!-- Crisp top machined specular highlight -->
+    <path d="M 136 249 L 376 249"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="3" stroke-linecap="round"/>
+
+    <!-- Inner recessed socket cavity with chamfered bezel -->
+    <path d="M 146 267
+             L 366 267
+             Q 383 267 379 284
+             L 361 368
+             Q 357 385 339 385
+             L 173 385
+             Q 155 385 151 368
+             L 133 284
+             Q 129 267 146 267 Z"
+          fill="url(#cavityGrad)" stroke="url(#socketBevel)" stroke-width="3"/>
+
+    <!-- Central J1962 alignment divider rib & polarization key -->
+    <rect x="156" y="322" width="200" height="8" rx="4" fill="#233148"/>
+    <rect x="234" y="317" width="44" height="18" rx="5" fill="#324461"/>
+    <line x1="239" y1="320" x2="273" y2="320" stroke="#647AA0" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/>
+
+    <!-- Top row: 6 vertically aligned J1962 contact pins (1:1 pin-to-gap rhythm, center pair lit blue) -->
+    <g id="pins-top">
+      <rect x="168" y="284" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="200" y="284" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="232" y="284" width="16" height="28" rx="5.5" fill="url(#pinBlue)"/>
+      <rect x="264" y="284" width="16" height="28" rx="5.5" fill="url(#pinBlue)"/>
+      <rect x="296" y="284" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="328" y="284" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+    </g>
+
+    <!-- Bottom row: 6 vertically aligned J1962 contact pins (center pair lit emerald) -->
+    <g id="pins-bottom">
+      <rect x="168" y="340" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="200" y="340" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="232" y="340" width="16" height="28" rx="5.5" fill="url(#pinGreen)"/>
+      <rect x="264" y="340" width="16" height="28" rx="5.5" fill="url(#pinGreen)"/>
+      <rect x="296" y="340" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+      <rect x="328" y="340" width="16" height="28" rx="5.5" fill="url(#pinSilver)"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+[package]
+name = "j2534-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SAE J2534-1 API constants and ABI types, verified against published headers"
+
+[dependencies]

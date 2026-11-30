@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="VCI Bridge J2534 Pass-Thru Driver (64-bit x64 + 32-bit WOW64)"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="VCI Bridge (open source)"
+           UpgradeCode="7B4C9E12-3D8A-4A56-9E21-102938475664">
+    <Package InstallerVersion="200"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Comments="SAE J2534-1 / J2534-2 Pass-Through Driver (64-bit x64 + 32-bit WOW64 for DAS/Xentry) and tray app" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of VCI Bridge J2534 Driver is already installed." />
+
+    <Icon Id="VciBridgeIcon.ico" SourceFile="scripts/vcibridge.ico" />
+    <Property Id="ARPPRODUCTICON" Value="VciBridgeIcon.ico" />
+
+    <Media Id="1" Cabinet="vcibridge_x64.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="VCI Bridge J2534">
+          <Directory Id="DIR_X64" Name="x64">
+            <Component Id="CompDriverX64" Guid="B1029384-2222-4B22-8C33-000000000001" Win64="yes">
+              <File Id="FileDllX64" Name="vcibridge.dll" Source="dist/windows/x64/vcibridge.dll" KeyPath="yes" />
+              <File Id="FileMgrX64" Name="vcibridge-manager.exe" Source="dist/windows/x64/vcibridge-manager.exe" />
+              <File Id="FileTrayX64" Name="vcibridge-tray.exe" Source="dist/windows/x64/vcibridge-tray.exe" />
+              <File Id="FilePrbX64" Name="vcibridge-probe.exe" Source="dist/windows/x64/vcibridge-probe.exe" />
+              <File Id="FileDocX64" Name="windows-install.md" Source="dist/windows/windows-install.md" />
+
+              <RegistryKey Root="HKLM" Key="Software\PassThruSupport.04.04\VCI Bridge">
+                <RegistryValue Type="string" Name="Name" Value="VCI Bridge" />
+                <RegistryValue Type="string" Name="Vendor" Value="VCI Bridge (unofficial)" />
+                <RegistryValue Type="string" Name="FunctionLibrary" Value="[DIR_X64]vcibridge.dll" />
+                <RegistryValue Type="string" Name="ConfigApplication" Value="[DIR_X64]vcibridge-manager.exe" />
+                <RegistryValue Type="integer" Name="DeviceId" Value="0" />
+                <RegistryValue Type="integer" Name="CAN" Value="1" />
+                <RegistryValue Type="integer" Name="CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO15765" Value="1" />
+                <RegistryValue Type="integer" Name="ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SW_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SW_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FT_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FT_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FD_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FD_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH1" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH2" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH3" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH1" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH2" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH3" Value="1" />
+                <RegistryValue Type="integer" Name="J1850VPW" Value="1" />
+                <RegistryValue Type="integer" Name="J1850VPW_PS" Value="1" />
+                <RegistryValue Type="integer" Name="J1850PWM" Value="1" />
+                <RegistryValue Type="integer" Name="J1850PWM_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SCI_A_Engine" Value="0" />
+                <RegistryValue Type="integer" Name="SCI_A_Engine2" Value="0" />
+              </RegistryKey>
+            </Component>
+          </Directory>
+
+          <Directory Id="DIR_X86" Name="x86">
+            <Component Id="CompDriverWow64" Guid="B1029384-2222-4B22-8C33-000000000002" Win64="no">
+              <File Id="FileDllWow64" Name="vcibridge.dll" Source="dist/windows/x86/vcibridge.dll" KeyPath="yes" />
+              <File Id="FileMgrWow64" Name="vcibridge-manager.exe" Source="dist/windows/x86/vcibridge-manager.exe" />
+              <File Id="FilePrbWow64" Name="vcibridge-probe.exe" Source="dist/windows/x86/vcibridge-probe.exe" />
+
+              <RegistryKey Root="HKLM" Key="Software\PassThruSupport.04.04\VCI Bridge">
+                <RegistryValue Type="string" Name="Name" Value="VCI Bridge" />
+                <RegistryValue Type="string" Name="Vendor" Value="VCI Bridge (unofficial)" />
+                <RegistryValue Type="string" Name="FunctionLibrary" Value="[DIR_X86]vcibridge.dll" />
+                <RegistryValue Type="string" Name="ConfigApplication" Value="[DIR_X64]vcibridge-manager.exe" />
+                <RegistryValue Type="integer" Name="DeviceId" Value="0" />
+                <RegistryValue Type="integer" Name="CAN" Value="1" />
+                <RegistryValue Type="integer" Name="CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO15765" Value="1" />
+                <RegistryValue Type="integer" Name="ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SW_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SW_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FT_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FT_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FD_CAN_PS" Value="1" />
+                <RegistryValue Type="integer" Name="FD_ISO15765_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH1" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH2" Value="1" />
+                <RegistryValue Type="integer" Name="ISO9141_CH3" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_PS" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH1" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH2" Value="1" />
+                <RegistryValue Type="integer" Name="ISO14230_CH3" Value="1" />
+                <RegistryValue Type="integer" Name="J1850VPW" Value="1" />
+                <RegistryValue Type="integer" Name="J1850VPW_PS" Value="1" />
+                <RegistryValue Type="integer" Name="J1850PWM" Value="1" />
+                <RegistryValue Type="integer" Name="J1850PWM_PS" Value="1" />
+                <RegistryValue Type="integer" Name="SCI_A_Engine" Value="0" />
+                <RegistryValue Type="integer" Name="SCI_A_Engine2" Value="0" />
+              </RegistryKey>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="VCI Bridge J2534">
+          <Component Id="CompStartMenuX64" Guid="B1029384-2222-4B22-8C33-000000000003" Win64="yes">
+            <Shortcut Id="StartMenuShortcutX64"
+                      Name="VCI Bridge"
+                      Description="VCI Bridge tray (J2534 connection manager)"
+                      Target="[DIR_X64]vcibridge-tray.exe"
+                      Arguments="--show"
+                      WorkingDirectory="DIR_X64"
+                      Icon="VciBridgeIcon.ico" />
+            <RemoveFolder Id="CleanupStartMenuX64" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\VciBridge" Name="installed_x64" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="DesktopFolder" Name="Desktop">
+        <Component Id="CompDesktopX64" Guid="B1029384-2222-4B22-8C33-000000000004" Win64="yes">
+          <Shortcut Id="DesktopShortcutX64"
+                    Name="VCI Bridge J2534"
+                    Description="VCI Bridge tray (J2534 connection manager)"
+                    Target="[DIR_X64]vcibridge-tray.exe"
+                    Arguments="--show"
+                    WorkingDirectory="DIR_X64"
+                    Icon="VciBridgeIcon.ico" />
+          <RegistryValue Root="HKCU" Key="Software\VciBridge" Name="desktop_x64" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <CustomAction Id="StopRunningManagerX64"
+                  FileKey="FileMgrX64"
+                  ExeCommand="--stop-running"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="PostInstallCheckX64"
+                  FileKey="FileMgrX64"
+                  ExeCommand="--post-install"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopRunningManagerX64" After="CostFinalize" />
+      <Custom Action="PostInstallCheckX64" After="InstallFinalize">NOT REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
+
+    <Feature Id="DefaultFeature" Title="VCI Bridge J2534 Driver (x64 + x86 WOW64)" Level="1">
+      <ComponentRef Id="CompDriverX64" />
+      <ComponentRef Id="CompDriverWow64" />
+      <ComponentRef Id="CompStartMenuX64" />
+      <ComponentRef Id="CompDesktopX64" />
+    </Feature>
+  </Product>
+</Wix>

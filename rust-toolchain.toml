@@ -1,0 +1,7 @@
+# Pinned so every machine and agent builds with the same compiler.
+# The tray (egui 0.37) needs >= 1.95. Bump deliberately, then re-run
+# `cargo test`, the Windows cross builds and the Android build
+# (`scripts/build_android.sh`).
+[toolchain]
+channel = "1.100.0"
+targets = ["i686-pc-windows-gnu", "x86_64-pc-windows-gnu", "aarch64-linux-android", "x86_64-linux-android"]

@@ -1,0 +1,22 @@
+LIBRARY vcibridge.dll
+EXPORTS
+    PassThruOpen
+    PassThruClose
+    PassThruReadVersion
+    PassThruTerm
+    PassThruConnect
+    PassThruDisconnect
+    PassThruStartMsgFilter
+    PassThruStopMsgFilter
+    PassThruWriteMsgs
+    PassThruReadMsgs
+    PassThruGetStatus
+    PassThruIoctl
+    PassThruSetProgrammingVoltage
+    PassThruStartPeriodicMsg
+    PassThruStopPeriodicMsg
+    ; Optional / legacy extensions
+    PassThruGetLastError
+    PassThruResetBoard
+    PassThruLoadData
+    PassThruGetSerial
