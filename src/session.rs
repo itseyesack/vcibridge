@@ -9,21 +9,36 @@
 //! `PassThruClose` would.
 
 use crate::{
-    PassThruClose, PassThruConnect, PassThruDisconnect, PassThruGetLastError, PassThruIoctl,
-    PassThruOpen, PassThruReadMsgs, PassThruReadVersion, PassThruSetProgrammingVoltage,
-    PassThruStartMsgFilter, PassThruStartPeriodicMsg, PassThruStopMsgFilter,
-    PassThruStopPeriodicMsg, PassThruWriteMsgs,
+    PassThruConnect, PassThruDisconnect, PassThruGetLastError, PassThruIoctl, PassThruOpen,
+    PassThruReadMsgs, PassThruReadVersion, PassThruSetProgrammingVoltage,
+    PassThruStartPeriodicMsg, PassThruStopMsgFilter, PassThruStopPeriodicMsg, PassThruWriteMsgs,
 };
-use j2534_spec::{status, PASSTHRU_MSG, SBYTE_ARRAY, SCONFIG, SCONFIG_LIST};
+#[cfg(test)]
+use crate::PassThruClose;
+use j2534_spec::{status, PASSTHRU_MSG, SBYTE_ARRAY, SCONFIG, SCONFIG_LIST, SPARAM, SPARAM_LIST};
 use passthru::wire::{
     self, func, ioctl_shapes, read_frame, write_frame, Param, Reader, Shape, WireError, WireMsg, Writer,
 };
 use std::collections::HashSet;
 use std::ffi::{c_char, c_ulong, c_void, CString};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+
+static SERVER_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as a pass-thru session server (`vcibridge-manager` /
+/// Android) so `PassThru*` calls invoked by `session.rs` always execute
+/// against the local `engine` and never loop back to a remote daemon (T-079).
+pub fn set_server_mode() {
+    SERVER_MODE.store(true, Ordering::SeqCst);
+}
+
+pub fn is_server_mode() -> bool {
+    SERVER_MODE.load(Ordering::SeqCst)
+}
 
 /// Name sent in `HELLO`.
 pub const IMPLEMENTER: &str = "VCI Bridge";
@@ -100,6 +115,7 @@ pub fn start<S: Read + Write + Send + 'static>(stream: S, client: String) -> Res
         stream,
         client,
         String::new(),
+        crate::profiles::standard_j2534_2(),
         #[cfg(unix)]
         None,
     )
@@ -107,21 +123,40 @@ pub fn start<S: Read + Write + Send + 'static>(stream: S, client: String) -> Res
 
 /// Serve a Unix-domain socket session, recording `package` and a cloned socket
 /// handle so stale same-app sessions or user-confirmed handoffs can call
-/// [`drop_active`].
+/// [`drop_active`]. Resolves the persona automatically from the built-in catalog.
 #[cfg(unix)]
 pub fn start_unix(
     stream: std::os::unix::net::UnixStream,
     client: String,
     package: String,
 ) -> Result<(), i32> {
+    let resolved = crate::profiles::ProfileCatalog::builtin().resolve(
+        None,
+        Some(&package),
+        None,
+        true,
+        None,
+    );
+    start_unix_with_persona(stream, client, package, resolved.persona)
+}
+
+/// Serve a Unix-domain socket session with an explicit resolved [`PersonaProfile`].
+#[cfg(unix)]
+pub fn start_unix_with_persona(
+    stream: std::os::unix::net::UnixStream,
+    client: String,
+    package: String,
+    persona: crate::profiles::PersonaProfile,
+) -> Result<(), i32> {
     let abort_stream = stream.try_clone().ok();
-    start_inner(stream, client, package, abort_stream)
+    start_inner(stream, client, package, persona, abort_stream)
 }
 
 fn start_inner<S: Read + Write + Send + 'static>(
     stream: S,
     client: String,
     package: String,
+    persona: crate::profiles::PersonaProfile,
     #[cfg(unix)] abort_stream: Option<std::os::unix::net::UnixStream>,
 ) -> Result<(), i32> {
     let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -141,7 +176,7 @@ fn start_inner<S: Read + Write + Send + 'static>(
     std::thread::Builder::new()
         .name("vcibridge-session".into())
         .spawn(move || {
-            serve(stream, &client);
+            serve_with_persona(stream, &client, persona);
             let mut a = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
             if a.as_ref().map(|s| s.id) == Some(sid) {
                 *a = None;
@@ -157,18 +192,83 @@ fn start_inner<S: Read + Write + Send + 'static>(
         })
 }
 
-/// What a session holds open, released when it ends.
+/// What a session holds open, tagged with the backend generation at open time
+/// so stale handles from before an Android BT reconnect never close or
+/// disconnect a freshly attached adapter (audit H-2).
 #[derive(Default)]
 struct Held {
-    opens: Vec<u32>,
-    channels: HashSet<u32>,
+    opens: Vec<(u32, u64)>,
+    channels: HashSet<(u32, u64)>,
 }
 
 /// Serve requests until the socket closes, then release what's held.
-pub fn serve<S: Read + Write>(mut stream: S, client: &str) {
-    crate::trace::log(format_args!("session: {client} connected"));
+pub fn serve<S: Read + Write>(stream: S, client: &str) {
+    serve_with_persona(stream, client, crate::profiles::standard_j2534_2());
+}
+
+/// Serve requests with a specific [`PersonaProfile`] pinned for the session.
+pub fn serve_with_persona<S: Read + Write>(
+    stream: S,
+    client: &str,
+    persona: crate::profiles::PersonaProfile,
+) {
+    serve_with_hooks(
+        stream,
+        client,
+        move |_hello_client, _open_dev| Ok(persona.clone()),
+    );
+}
+
+/// Serve a normalized pass-thru session (`passthru::wire`), invoking
+/// `on_open(hello_client, open_device_name)` on each `OPEN` request to resolve
+/// the client's [`PersonaProfile`] and (in `vcibridge-manager`) auto-connect
+/// the hardware adapter if disconnected (T-079).
+pub fn serve_with_hooks<S, F>(mut stream: S, fallback_client: &str, mut on_open: F)
+where
+    S: Read + Write,
+    F: FnMut(&str, &str) -> Result<crate::profiles::PersonaProfile, i32>,
+{
+    set_server_mode();
+    let mut client_name = fallback_client.to_string();
     let mut held = Held::default();
+    let mut announced = false;
     while let Ok(f) = read_frame(&mut stream) {
+        if f.func == func::HELLO {
+            if let Ok(mut r) = (|| -> Result<Reader<'_>, WireError> { Ok(Reader::new(&f.body)) })() {
+                if let (Ok(_ver), Ok(c)) = (r.u32(), r.str()) {
+                    if !c.trim().is_empty() {
+                        client_name = c;
+                    }
+                }
+            }
+        } else if f.func == func::OPEN {
+            let dev_name = Reader::new(&f.body).str().unwrap_or_default();
+            match on_open(&client_name, &dev_name) {
+                Ok(persona) => {
+                    let pid = persona.id.clone();
+                    let pver = persona.version.clone();
+                    crate::engine::set_active_persona(persona);
+                    if !announced {
+                        announced = true;
+                        match crate::engine::active_backend_summary() {
+                            Some((name, fw)) => crate::trace::log(format_args!(
+                                "session: {client_name} connected (adapter={name} fw={fw} persona={pid}@{pver})"
+                            )),
+                            None => crate::trace::log(format_args!(
+                                "session: {client_name} connected (adapter=none persona={pid}@{pver})"
+                            )),
+                        }
+                    }
+                }
+                Err(rc) => {
+                    let body = err(rc).0;
+                    if write_frame(&mut stream, f.id, f.func, &body).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         let body = handle(&mut held, f.func, &f.body).unwrap_or_else(|WireError| {
             let mut w = Writer::new();
             w.i32(status::ERR_INVALID_MSG);
@@ -178,13 +278,16 @@ pub fn serve<S: Read + Write>(mut stream: S, client: &str) {
             break;
         }
     }
-    for ch in held.channels.drain() {
-        unsafe { PassThruDisconnect(ch as c_ulong) };
+    for (ch, ch_gen) in held.channels.drain() {
+        if crate::engine::backend_generation() == ch_gen {
+            unsafe { PassThruDisconnect(ch as c_ulong) };
+        }
     }
-    for dev in held.opens.drain(..) {
-        unsafe { PassThruClose(dev as c_ulong) };
+    for (dev, open_gen) in held.opens.drain(..) {
+        crate::engine::close_if_generation(dev, open_gen);
     }
-    crate::trace::log(format_args!("session: {client} ended"));
+    crate::engine::reset_active_persona();
+    crate::trace::log(format_args!("session: {client_name} ended"));
 }
 
 fn ok() -> Writer {
@@ -249,7 +352,8 @@ fn handle(held: &mut Held, f: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
                 let mut id: c_ulong = 0;
                 match PassThruOpen(name.as_ptr(), &mut id) {
                     0 => {
-                        held.opens.push(id as u32);
+                        let bgen = crate::engine::backend_generation();
+                        held.opens.push((id as u32, bgen));
                         let mut w = ok();
                         w.u32(id as u32);
                         w
@@ -259,16 +363,20 @@ fn handle(held: &mut Held, f: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
             }
             func::CLOSE => {
                 let dev = r.u32()?;
-                // Only closes this session opened: never the app's own open.
-                match held.opens.iter().position(|&d| d == dev) {
+                // Only closes this session opened: never the app's own open,
+                // and never a newly attached backend after BT reconnect (H-2).
+                match held.opens.iter().position(|&(d, _)| d == dev) {
                     None => err(status::ERR_INVALID_DEVICE_ID),
-                    Some(i) => match PassThruClose(dev as c_ulong) {
-                        0 => {
-                            held.opens.remove(i);
-                            ok()
+                    Some(i) => {
+                        let (_, open_gen) = held.opens[i];
+                        match crate::engine::close_if_generation(dev, open_gen) {
+                            0 => {
+                                held.opens.remove(i);
+                                ok()
+                            }
+                            rc => err(rc),
                         }
-                        rc => err(rc),
-                    },
+                    }
                 }
             }
             func::CONNECT => {
@@ -276,7 +384,8 @@ fn handle(held: &mut Held, f: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
                 let mut ch: c_ulong = 0;
                 match PassThruConnect(dev as c_ulong, proto as c_ulong, flags as c_ulong, baud as c_ulong, &mut ch) {
                     0 => {
-                        held.channels.insert(ch as u32);
+                        held.channels
+                            .insert((ch as u32, crate::engine::backend_generation()));
                         let mut w = ok();
                         w.u32(ch as u32);
                         w
@@ -288,7 +397,7 @@ fn handle(held: &mut Held, f: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
                 let ch = r.u32()?;
                 match PassThruDisconnect(ch as c_ulong) {
                     0 => {
-                        held.channels.remove(&ch);
+                        held.channels.retain(|&(c, _)| c != ch);
                         ok()
                     }
                     rc => err(rc),
@@ -343,26 +452,28 @@ fn handle(held: &mut Held, f: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
             }
             func::START_MSG_FILTER => {
                 let (ch, kind) = (r.u32()?, r.u32()?);
-                let mut mask = to_ffi(&r.msg()?);
-                let mut pattern = to_ffi(&r.msg()?);
-                let mut flow = match r.u8()? {
+                let mask = r.msg()?;
+                let pattern = r.msg()?;
+                let flow = match r.u8()? {
                     0 => None,
-                    _ => Some(to_ffi(&r.msg()?)),
+                    _ => Some(r.msg()?),
                 };
-                let flow_ptr = flow.as_mut().map_or(std::ptr::null_mut(), |m| m as *mut PASSTHRU_MSG);
-                let mut id: c_ulong = 0;
-                // lib.rs takes the message pointers as `*mut c_ulong`.
-                match PassThruStartMsgFilter(
-                    ch as c_ulong,
-                    kind as c_ulong,
-                    &mut mask as *mut PASSTHRU_MSG as *mut c_ulong,
-                    &mut pattern as *mut PASSTHRU_MSG as *mut c_ulong,
-                    flow_ptr as *mut c_ulong,
-                    &mut id,
-                ) {
+                let tx_flags = mask.tx_flags
+                    | pattern.tx_flags
+                    | flow.as_ref().map_or(0, |f| f.tx_flags);
+                let flow_bytes: &[u8] = flow.as_ref().map_or(&[], |f| f.data.as_slice());
+                let (rc, id) = crate::engine::start_msg_filter_with_flags(
+                    ch,
+                    kind,
+                    &mask.data,
+                    &pattern.data,
+                    flow_bytes,
+                    tx_flags,
+                );
+                match rc {
                     0 => {
                         let mut w = ok();
-                        w.u32(id as u32);
+                        w.u32(id);
                         w
                     }
                     rc => err(rc),
@@ -426,6 +537,8 @@ unsafe fn ioctl(handle: u32, id: u32, input: Param) -> Writer {
     // Input.
     let mut configs: Vec<SCONFIG> = Vec::new();
     let mut list = SCONFIG_LIST { NumOfParams: 0, ConfigPtr: std::ptr::null_mut() };
+    let mut params: Vec<SPARAM> = Vec::new();
+    let mut param_list = SPARAM_LIST { NumOfParams: 0, ParamPtr: std::ptr::null_mut() };
     let mut in_bytes: Vec<u8> = Vec::new();
     let mut in_arr = SBYTE_ARRAY { NumOfBytes: 0, BytePtr: std::ptr::null_mut() };
     let mut in_msg = PASSTHRU_MSG::new(0);
@@ -436,6 +549,15 @@ unsafe fn ioctl(handle: u32, id: u32, input: Param) -> Writer {
             list.NumOfParams = configs.len() as u32;
             list.ConfigPtr = configs.as_mut_ptr();
             &mut list as *mut SCONFIG_LIST as *mut c_void
+        }
+        (Shape::ParamList, Param::ParamList(l)) => {
+            params = l
+                .into_iter()
+                .map(|(p, v, s)| SPARAM { Parameter: p, Value: v, Supported: s })
+                .collect();
+            param_list.NumOfParams = params.len() as u32;
+            param_list.ParamPtr = params.as_mut_ptr();
+            std::ptr::null_mut()
         }
         (Shape::Bytes, Param::Bytes(b)) => {
             in_bytes = b;
@@ -458,6 +580,7 @@ unsafe fn ioctl(handle: u32, id: u32, input: Param) -> Writer {
         Shape::U32 => &mut out_u32 as *mut c_ulong as *mut c_void,
         Shape::Bytes => &mut out_arr as *mut SBYTE_ARRAY as *mut c_void,
         Shape::Msg => &mut out_msg as *mut PASSTHRU_MSG as *mut c_void,
+        Shape::ParamList => &mut param_list as *mut SPARAM_LIST as *mut c_void,
         Shape::None | Shape::ConfigList => std::ptr::null_mut(),
     };
     let rc = PassThruIoctl(h, idl, p_in, p_out);
@@ -467,6 +590,7 @@ unsafe fn ioctl(handle: u32, id: u32, input: Param) -> Writer {
     let out = match out_shape {
         Shape::None => Param::None,
         Shape::ConfigList => Param::ConfigList(configs.iter().map(|c| (c.Parameter, c.Value)).collect()),
+        Shape::ParamList => Param::ParamList(params.iter().map(|p| (p.Parameter, p.Value, p.Supported)).collect()),
         Shape::U32 => Param::U32(out_u32 as u32),
         Shape::Bytes => {
             let n = (out_arr.NumOfBytes as usize).min(out_bytes.len());
@@ -480,7 +604,7 @@ unsafe fn ioctl(handle: u32, id: u32, input: Param) -> Writer {
     w
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use passthru::client::Session;
@@ -524,6 +648,51 @@ mod tests {
             other => panic!("{other:?}"),
         }
         s.stop_filter(ch, fid).unwrap();
+
+        // FIVE_BAUD_INIT over the session wire protocol must return exactly 2 keybytes (I-031).
+        let kch = s.connect(dev, j2534_spec::protocol::ISO9141, 0, 10_400).unwrap();
+        match s.ioctl(kch, wire::ioctl::FIVE_BAUD_INIT, &Param::Bytes(vec![0x33])) {
+            Ok(Param::Bytes(kw)) => assert_eq!(kw.len(), 2, "expected 2 keybytes, got {kw:02X?}"),
+            other => panic!("unexpected FIVE_BAUD_INIT reply: {other:?}"),
+        }
+        // J2534-2 GET_DEVICE_INFO (0x800C) and GET_PROTOCOL_INFO (0x800D) over the session socket.
+        match s.ioctl(
+            dev,
+            wire::ioctl::GET_DEVICE_INFO,
+            &Param::ParamList(vec![
+                (j2534_spec::device_info::ISO15765_MAX_CHANNELS, 0, 0),
+                (j2534_spec::device_info::J1962_PIN_MUX_MASK, 0, 0),
+            ]),
+        ) {
+            Ok(Param::ParamList(v)) => {
+                assert_eq!(
+                    v[0],
+                    (
+                        j2534_spec::device_info::ISO15765_MAX_CHANNELS,
+                        crate::engine::SAME_BUS_MAX_LOGICAL_CHANNELS,
+                        1
+                    )
+                );
+                assert_eq!(v[1], (j2534_spec::device_info::J1962_PIN_MUX_MASK, 0x7FE7_7FE7, 1));
+            }
+            other => panic!("unexpected GET_DEVICE_INFO reply: {other:?}"),
+        }
+        match s.ioctl(
+            kch,
+            wire::ioctl::GET_PROTOCOL_INFO,
+            &Param::ParamList(vec![
+                (j2534_spec::protocol_info::MIN_MSG_LENGTH, 0, 0),
+                (j2534_spec::protocol_info::MAX_FLOW_CONTROL_FILTERS, 0, 0),
+            ]),
+        ) {
+            Ok(Param::ParamList(v)) => {
+                assert_eq!(v[0], (j2534_spec::protocol_info::MIN_MSG_LENGTH, 1, 1));
+                assert_eq!(v[1], (j2534_spec::protocol_info::MAX_FLOW_CONTROL_FILTERS, 0, 1));
+            }
+            other => panic!("unexpected GET_PROTOCOL_INFO reply: {other:?}"),
+        }
+        s.disconnect(kch).unwrap();
+
         // A close for a device this session never opened is refused.
         assert_eq!(s.close(dev + 1), Err(status::ERR_INVALID_DEVICE_ID));
 
@@ -542,5 +711,84 @@ mod tests {
         let (b, _b2) = UnixStream::pair().unwrap();
         assert_eq!(start(b, "second".into()), Err(status::ERR_DEVICE_IN_USE));
         assert_eq!(active_client().as_deref(), Some("first"));
+    }
+
+    /// Audit H-2 + M-8: if Android detaches and reconnects a fresh backend while
+    /// a client session still holds an old open handle, closing or hanging up
+    /// that stale session must NOT close the freshly reconnected adapter, and
+    /// `supported_protocols()` reflects the attached adapter without locking `device`.
+    #[test]
+    fn stale_session_close_after_reconnect_does_not_teardown_new_backend() {
+        let _g = crate::engine::test_lock();
+        crate::engine::term();
+        crate::engine::install_backend(Box::new(crate::backend::mock::MockBackend::new()));
+        assert_eq!(crate::engine::open(None), status::STATUS_NOERROR); // Link.kt open (opens=1)
+        assert!(!crate::engine::supported_protocols().is_empty());
+
+        let (client_end, server_end) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || serve(server_end, "stale-client"));
+        let s = Session::handshake(client_end, "stale-client").unwrap();
+        let dev = s.open("").unwrap(); // opens=2
+        let _ch = s.connect(dev, j2534_spec::protocol::ISO15765, 0, 500_000).unwrap();
+
+        // Simulate BT drop: Link.kt closes its open (opens=1) and detaches.
+        assert_eq!(crate::engine::close(1), status::STATUS_NOERROR);
+        crate::engine::uninstall_backend();
+        assert!(crate::engine::supported_protocols().is_empty());
+        assert_eq!(
+            s.ioctl(dev, wire::ioctl::READ_VBATT, &Param::None),
+            Err(status::ERR_DEVICE_NOT_CONNECTED)
+        );
+
+        // Simulate user reconnecting in VCI Bridge while stale session is still connected.
+        crate::engine::install_backend(Box::new(crate::backend::mock::MockBackend::new()));
+        assert_eq!(crate::engine::open(None), status::STATUS_NOERROR); // Link.kt fresh open (opens=1, gen+1)
+        assert!(!crate::engine::supported_protocols().is_empty());
+
+        // Stale client closes its old handle and hangs up: must NOT tear down the new link!
+        assert_eq!(s.close(dev), Ok(()));
+        drop(s);
+        server.join().unwrap();
+
+        // Fresh adapter link held by Link.kt is still alive and responsive.
+        assert_eq!(crate::engine::ioctl_read_vbatt().0, status::STATUS_NOERROR);
+        assert_eq!(crate::engine::close(1), status::STATUS_NOERROR);
+    }
+
+    #[test]
+    fn start_msg_filter_accepts_zero_protocol_id_without_misaligned_cast() {
+        let _g = crate::engine::test_lock();
+        crate::engine::term();
+        crate::engine::install_backend(Box::new(crate::backend::mock::MockBackend::new()));
+        let (client_end, server_end) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || serve(server_end, "filter-client"));
+        let s = Session::handshake(client_end, "filter-client").unwrap();
+        let dev = s.open("").unwrap();
+        let ch = s.connect(dev, j2534_spec::protocol::ISO15765, 0, 500_000).unwrap();
+        let mask = WireMsg {
+            protocol_id: 0,
+            rx_status: 0,
+            tx_flags: j2534_spec::tx_flags::ISO15765_FRAME_PAD,
+            timestamp: 0,
+            extra_data_index: 0,
+            data: vec![0x00, 0x00, 0x07, 0xFF],
+        };
+        let pat = WireMsg {
+            data: vec![0x00, 0x00, 0x07, 0xE8],
+            ..mask.clone()
+        };
+        let fc = WireMsg {
+            data: vec![0x00, 0x00, 0x07, 0xE0],
+            ..mask.clone()
+        };
+        let fid = s
+            .start_filter(ch, j2534_spec::filter::FLOW_CONTROL_FILTER, &mask, &pat, Some(&fc))
+            .expect("FLOW_CONTROL_FILTER with protocol_id=0 must succeed");
+        assert!(fid > 0);
+        s.stop_filter(ch, fid).unwrap();
+        s.disconnect(ch).unwrap();
+        s.close(dev).unwrap();
+        drop(s);
+        server.join().unwrap();
     }
 }

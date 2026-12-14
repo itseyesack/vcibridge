@@ -262,9 +262,9 @@ unsafe fn attach_runloop_heartbeat() {
 /// Run the current thread's run loop for `seconds` of *wall-clock* time.
 /// On a thread with no run-loop sources attached, `CFRunLoopRunInMode`
 /// returns `kCFRunLoopRunFinished` immediately instead of waiting, so we
-/// loop against a real deadline and sleep out any shortfall. Without this,
-/// `CFRunLoopRunInMode` returns immediately on a thread with no run-loop sources,
-/// making connect waits complete in microseconds.
+/// loop against a real deadline and sleep out any shortfall. Without this
+/// the connect waits used to complete in microseconds (see
+/// project/FINDINGS.md F-011).
 fn spin(seconds: f64) {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
     loop {
@@ -292,7 +292,8 @@ fn spin(seconds: f64) {
 /// Pump the **main** thread's run loop until `stop` is cleared. IOBluetooth
 /// delivers RFCOMM delegate callbacks on the main dispatch queue, so a
 /// process using the native transport must keep its main thread pumping
-/// (RX only arrives while the main queue is serviced). Call
+/// (verified pattern: project/FINDINGS.md F-011 and the standalone
+/// ObjC probes — RX only arrives while the main queue is serviced). Call
 /// this from the process's main thread for the lifetime of the link; the
 /// transport itself runs on a reader thread.
 pub fn pump_main_runloop(stop: &AtomicBool) {
@@ -312,7 +313,8 @@ unsafe fn find_device(mac: Option<&str>, hints: &[&str]) -> Option<*mut c_void> 
         return None;
     }
     if let Some(mac) = mac {
-        let ns = nsstring_from(mac);
+        let normalized = mac.replace('-', ":");
+        let ns = nsstring_from(&normalized);
         let dev: *mut c_void = msg1(device_cls, sel_device_with_address(), ns);
         if !dev.is_null() {
             let dev: *mut c_void = msg0(dev, sel_retain());
@@ -340,7 +342,7 @@ unsafe fn find_device(mac: Option<&str>, hints: &[&str]) -> Option<*mut c_void> 
 }
 
 /// Enumerate macOS's paired Bluetooth devices as `(mac, name)` pairs, e.g.
-/// `("AA:BB:CC:44:55:66", "JV11DEMO00000001")`. Used by the connection
+/// `("02:00:00:00:00:02", "JV11000000000001")`. Used by the connection
 /// manager to build its adapter inventory without shelling out.
 pub fn paired_devices() -> Vec<(String, String)> {
     let pool = unsafe { objc_autoreleasePoolPush() };
@@ -371,7 +373,7 @@ pub fn paired_devices() -> Vec<(String, String)> {
 }
 
 /// Discover the adapter's MAC address from paired devices (no channel
-/// opened). Returns e.g. `"AA:BB:CC:44:55:66"`.
+/// opened). Returns e.g. `"02:00:00:00:00:02"`.
 pub fn discover(hints: &[&str]) -> Option<String> {
     let pool = unsafe { objc_autoreleasePoolPush() };
     let result = unsafe {
@@ -535,7 +537,7 @@ fn reader_main(
         // thread's run loop, which is blocked waiting for us -> deadlock.
         // performSDPQuery: is fully async and triggers a page + SDP lookup,
         // which brings the ACL up ~350ms later; poll isConnected with the
-        // wall-clock spin() below.
+        // wall-clock spin() below (project/FINDINGS.md F-011).
         spin(0.2);
         say(format!(
             "isConnected before SDP: {}",

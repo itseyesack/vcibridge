@@ -5,10 +5,10 @@ Trust marks: ✅ seen in our captures · 📚 cross-checked against a cited sour
 Constant values (protocol IDs, flags, IOCTL IDs, config IDs, RxStatus bits)
 live in [`j2534-spec/src/lib.rs`](../../j2534-spec/src/lib.rs). This file covers *behavior*.
 
-Reference notes below cross-check against the **SAE J2534-1 (2002 edition)**
-(not redistributed; see [REFERENCES.md](../REFERENCES.md)). DAS and our DLL
-target v04.04, which added things such as `ISO9141_NO_CHECKSUM` and may change units.
-Where 04.04 could differ, it says so below.
+Reference notes below cross-check SAE J2534 (2002 edition, see
+[REFERENCES.md](../REFERENCES.md)) against live v04.04 behavior; DAS and our
+DLL target v04.04, which added flags such as `ISO9141_NO_CHECKSUM` and updated
+some timing units. Where 04.04 could differ, it says so below.
 
 ## Connect flags for K-line
 
@@ -31,7 +31,7 @@ Where 04.04 could differ, it says so below.
 - **AP200 firmware** ✅ (DAS traces):
   - In checksum mode it strips the checksum and reports `ExtraDataIndex == DataSize`.
   - The FAST_INIT reply does include the checksum ✅ (Sprinter capture).
-- **Driver behavior**: [`restore_kline_checksum`](../../src/backend/ap200/mod.rs) re-appends the checksum and sets `ExtraDataIndex` to match Figures 39/40. It skips frames whose KWP length shows the checksum is already present.
+- **Driver behavior**: [`restore_kline_checksum`](../../src/backend/j2534_rpc/mod.rs) re-appends the checksum and sets `ExtraDataIndex` to match Figures 39/40. It skips frames whose KWP length shows the checksum is already present.
 - **Why it matters**: on reconnect, DAS reads timing parameters from a fixed offset in its stored `C3 03` reply. A frame one byte short sent garbage `83 03` values and wedged DAS ([worked example](README.md#worked-example-das-on-the-sprinter-edc16-k-line)).
 
 ## PassThruReadMsgs 📚 [J2534-2002] §7.2.3
@@ -89,8 +89,8 @@ receives them.
 
 ## AP200 RX path
 
-- **Background reader** ([`RxPump`](../../src/backend/ap200/mod.rs)):
-  - One thread per channel polls `READ_MSGS` with a 1 ms adapter wait and queues messages locally.
+- **Background reader** ([`RxScheduler`](../../src/backend/j2534_rpc/mod.rs)):
+  - A single cooperative thread polls `READ_MSGS` round-robin across all active physical channels with a 1 ms adapter wait and queues messages locally.
   - `PassThruReadMsgs` reads that queue, so a 1 ms read returns immediately instead of after a Bluetooth round trip.
 - **Requests never overlap on the link**: a turn lock holds each request until its reply arrives.
   - Autel's app never overlaps requests (✅ captures), so we don't rely on the firmware handling it.

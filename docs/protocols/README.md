@@ -31,7 +31,7 @@ prefer rows backed by two sources or by our own captures.
 
 | Key | Source | Used for |
 |---|---|---|
-| [J2534-2002] | SAE J2534 Feb 2002 specification (not redistributed; see [REFERENCES.md](../REFERENCES.md)) | Message formats, checksum/ExtraDataIndex, config defaults, ReadMsgs semantics |
+| [J2534-2002] | SAE J2534 Feb 2002 specification (see [REFERENCES.md](../REFERENCES.md)) | Message formats, checksum/ExtraDataIndex, config defaults, ReadMsgs semantics |
 | [NefMoto] | [NefMoto/NefMotoOpenSource](https://github.com/NefMoto/NefMotoOpenSource) @ `9d46721a7c`, `Communication/KWP2000{Constants,Interface,Actions}.cs` | KWP2000 K-line: services, NRCs, sessions, key bytes, ATP TPI and units |
 | [freediag] | [fenugrec/freediag](https://github.com/fenugrec/freediag) @ `619d96ca53`, `scantool/diag_l2*.{c,h}` | ISO 14230 P1–P4 defaults, 5-baud W1–W5, key bytes, KB2 `8F` |
 | [RomRaider] | [RomRaider/RomRaider](https://github.com/RomRaider/RomRaider) @ `dafe0c36c1`, `src/main/java/com/romraider/io/j2534/api/` | Openport usage, KWP OBD requests, KB1 `E9` = standard timing |

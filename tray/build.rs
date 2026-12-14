@@ -1,6 +1,7 @@
 //! Windows (mingw): embed the app icon (scripts/vcibridge.rc, resource ID 1)
 //! and, for 32-bit builds, map the DWARF unwinder symbols to the SjLj ones
-//! the i686 mingw toolchain provides (same fix as the driver's build.rs).
+//! the i686 mingw toolchain provides (same fix as the driver's build.rs;
+//! project ISSUES I-021).
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();

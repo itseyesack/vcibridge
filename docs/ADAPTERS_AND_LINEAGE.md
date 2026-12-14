@@ -2,8 +2,8 @@
 
 This brief summarizes the verified hardware, firmware, and protocol-level
 findings across the VCI adapters supported by VCI Bridge. All three supported
-adapters share one J2534-RPC backend (`src/backend/ap200/`), parameterized by
-small `DeviceProfile` records.
+adapters share one J2534-RPC backend (`src/backend/j2534_rpc/`), parameterized
+by small `DeviceProfile` records.
 
 ---
 
@@ -46,6 +46,7 @@ speak the same Bluetooth Classic SPP (`RFCOMM` channel 1) J2534-RPC framing
 | **Electronic pin mux** | 13-pin SPI crossbar (`1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15`) | 13-pin SPI crossbar (same 13 non-power OBD pins) | Four 8:1 analog multiplexers (`CD4051`/`74HC4051`) covering all 13 non-power OBD pins |
 | **CAN controllers** | Internal CAN + SW-CAN / FT-CAN | Internal `bxCAN` + SW-CAN / FT-CAN | Dual internal `bxCAN` (`CAN0` dedicated to Pins 6+14; `CAN1` muxed to non-standard pairs such as Pins 3+11) + dedicated Pin 1 SW-CAN + FT-CAN |
 | **CAN-FD (`0x8011`/`0x8012`)** | None | None onboard (firmware queries for an external Autel CAN-FD adapter module) | Onboard `MCP2517FD`/`MCP2518FD` over `SPI1` *(implemented in driver; experimental / unverified on a live CAN-FD vehicle)* |
+| **Per-channel MCU caps** | 16 FC / 10 PASS / 10 BLOCK / 5 MCU periodics *(engine overflows to 10)*; 3 HW channel slots, 1 CAN controller | 16 FC / 10 PASS / 10 BLOCK / 5 MCU periodics *(engine overflows to 10)*; 3 HW channel slots, 1 CAN controller | 32 FC / 20 PASS / 20 BLOCK / 10 MCU periodics; 3 HW channel slots, 2 CAN controllers (`CAN0` `6+14`, `CAN1` muxed) |
 | **Idle link behavior** | Stable with periodic `READ_VBATT` keepalive | Stable with periodic `READ_VBATT` keepalive | Drops RFCOMM after ~20 s idle; kept alive by shared 3 s idle `READ_VBATT` keepalive |
 
 ---
@@ -96,10 +97,12 @@ Every difference between `AP200_PROFILE` / `AP2500_PROFILE` and
   - **TopScan:** Configures standard `W0`–`W4` timing parameters via
     `SET_CONFIG`, then invokes `ioctl 0x10000` directly (reply takes ~3–6.5 s;
     covered by a shared 10 s timeout).
-- **K-line `ISO14230` TX validation (`FAST_INIT`):** When `ISO9141_NO_CHECKSUM`
-  is clear and Autel 5-baud init was not run, both Autel and TopScan firmware
-  validate that `DataSize` excludes the checksum byte (returning
-  `ERR_INVALID_MSG = 0x0A` otherwise) and append the checksum in firmware.
+- **K-line TX checksum (`ISO9141` / `ISO14230`):** When `ISO9141_NO_CHECKSUM`
+  is clear and Autel `0x8002` 5-baud init was not run (including `ISO9141` +
+  `FAST_INIT`, `ISO14230` + `FAST_INIT`, and all TopScan K-line channels),
+  both Autel and TopScan firmware append the TX checksum natively. Host-side
+  TX checksum insertion is therefore enabled **only** after Autel's `0x8002`
+  5-baud descriptor reopens the channel with `0x0200`.
 - **K-line RX checksum restoration:** In checksum mode, firmware strips the
   trailing checksum on KWP frames (and on ISO9141 frames on TopScan). VCI
   Bridge restores the checksum byte and sets `ExtraDataIndex = DataSize - 1` as

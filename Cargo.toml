@@ -3,7 +3,7 @@ resolver = "2"
 members = ["j2534-spec", ".", "tray", "android/client/native"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -35,12 +35,11 @@ mock-backend = []
 
 [dependencies]
 j2534-spec = { path = "j2534-spec" }
+# The normalized J2534 session wire codec & client (Apache-2.0), shared across
+# Android and desktop (`vcibridge.dll` <-> `vcibridge-manager`, T-079).
+passthru-client = { path = "android/client/native" }
 serial2 = "0.2"
 libc = "0.2"
-
-[target.'cfg(unix)'.dependencies]
-# The Android session protocol codec (Apache-2.0), shared with the client.
-passthru-client = { path = "android/client/native" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # JNI glue for the Android app (src/android.rs).

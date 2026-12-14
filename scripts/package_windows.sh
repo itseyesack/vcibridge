@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Windows packages in dist/ from macOS/Linux:
+# Build the Windows packages in dist/ from the Mac (project T-054):
 #
 #   dist/VCI-Bridge-<v>-x64.msi      64-bit Windows (x64 + 32-bit WOW64 DLL for DAS/Xentry)
 #   dist/VCI-Bridge-<v>-x86.msi      32-bit Windows

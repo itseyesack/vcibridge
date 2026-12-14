@@ -1,4 +1,5 @@
-//! Autel AP200 backend: RFCOMM serial transport + verified AP200 J2534 RPC wire codec.
+//! Shared J2534-RPC backend (Autel AP200 / AP2500, Topdon TopScan):
+//! Bluetooth RFCOMM / serial / stream transport + verified J2534 RPC wire codec.
 //!
 //! # Wire Protocol (verified from live btsnoop capture on Mercedes Sprinter, 2026-11-07)
 //!
@@ -60,7 +61,7 @@ pub fn port_path() -> Option<PathBuf> {
         .and_then(|ports| {
             ports.into_iter().find(|p| {
                 let n = p.to_string_lossy().to_lowercase();
-                // The AP200 advertises as `AP-<serial>` (e.g. AP-DEMO00000001).
+                // The AP200 advertises as `AP-<serial>` (e.g. AP-000000000001).
                 n.contains("/cu.ap-") || n.contains("/tty.ap-") || n.contains("ap200")
                     || n.contains("autel") || n.contains("maxidas")
             })
@@ -136,7 +137,8 @@ pub fn wire_protocol_id_ps(protocol_id: u32) -> u32 {
     }
 }
 
-/// Map a caller's J2534-1 or J2534-2 `ProtocolID` onto the AP200/AP2500 wire `ProtocolID`.
+/// Map a caller's J2534-1 or J2534-2 `ProtocolID` onto the AP200's wire `ProtocolID`
+/// (verified from W211 EOBD, Sprinter captures, and AP2500 SRAM table `0x20000034`).
 pub fn wire_protocol_id(protocol_id: u32) -> u32 {
     use j2534_spec::protocol as p;
     match protocol_id {
@@ -152,12 +154,12 @@ pub fn wire_protocol_id(protocol_id: u32) -> u32 {
     }
 }
 
-/// Identity wire `ProtocolID` mapping (TopScan): plain
+/// Identity wire `ProtocolID` mapping (TopScan, FINDINGS F-065/F-066): plain
 /// J2534-1 IDs (`1..6`) auto-bind default OBD pins in firmware `Connect`, while
 /// J2534-2 `_PS` IDs (`0x8000..0x8012`) leave the hardware driver unbound until
 /// `SET_CONFIG(J1962_PINS = 0x8001)` selects `CAN0`/`CAN1`/SW-CAN/FT-CAN/CAN-FD
 /// or muxed K-line. Alternate vendor CAN-FD IDs (`0x1000C`/`0x1000D`) normalize
-/// to `0x8012`/`0x8011`.
+/// to `0x8012`/`0x8011` (`0x08042262`/`0x08041892`).
 pub fn wire_protocol_id_identity(protocol_id: u32) -> u32 {
     use j2534_spec::protocol as p;
     match protocol_id {
@@ -201,7 +203,7 @@ pub fn default_j1962_pins(wire_proto: u32) -> Option<u32> {
 /// Pins auto-bound by firmware inside `PassThruConnect` when a plain J2534-1
 /// `ProtocolID` (`1..6`) is sent on the wire (`None` for `_PS` protocols, which
 /// remain unbound until `SET_CONFIG(J1962_PINS)`).
-fn auto_bound_j1962_pins(wire_proto: u32, flags: u32) -> Option<u16> {
+fn auto_bound_j1962_pins(wire_proto: u32, flags: u32) -> Option<u32> {
     use j2534_spec::protocol as p;
     match wire_proto {
         p::J1850VPW => Some(0x0200),
@@ -242,9 +244,10 @@ pub mod kind {
 /// Firmware update commands, refused for every adapter by [`LiveLink`]
 /// requests and the manager's frame forwarding. The dangerous class is
 /// `kind=2` (0x10003 enter bootloader, 0x10002 image blocks, 0x10004
-/// checksum): seen only in vendor firmware updates on TopScan and AP2500.
+/// checksum): seen only in the vendor apps' firmware updates, on the TopScan
+/// (FINDINGS F-009; it put one into its bootloader) and the AP2500 (F-048).
 /// `kind=1` 0x10002-0x10004 are refused too, as a precaution: on Autel
-/// adapters 0x10003/0x10004 are ordinary vendor parameter ioctls, but
+/// adapters 0x10003/0x10004 are ordinary vendor parameter ioctls (F-048), but
 /// nothing here needs them and their TopScan meaning is unknown.
 pub fn is_firmware_command(call_kind: u32, opcode: u32) -> bool {
     call_kind == 2 || (call_kind == kind::IOCTL && (0x1_0002..=0x1_0004).contains(&opcode))
@@ -302,8 +305,8 @@ pub fn crc32c_ap200(data: &[u8]) -> u32 {
 ///
 /// The Topdon TopScan ("ArtiDiag VCI") speaks the same RPC framing as the
 /// Autel AP200: the codec, transport, RX pump, keepalive, timeouts, filters
-/// and ioctls are shared. Only verified profile differences belong here
-/// (see `docs/ADAPTERS_AND_LINEAGE.md`):
+/// and ioctls are shared. Only the differences proven in the car belong here
+/// (`project/vci/topscan.md`, FINDINGS F-037):
 ///
 /// * the `Open` handshake string (identity; the TopScan accepts both),
 /// * plain J2534-1 `ProtocolID`s on the wire instead of Autel's `*_PS` ids,
@@ -329,18 +332,20 @@ pub struct DeviceProfile {
     /// Wire ids for which `Msg.extra` carries the K-line checksum.
     pub is_kline: fn(u32) -> bool,
     /// True when the adapter has an electronic pin mux driven by
-    /// `SET_CONFIG J1962_PINS (0x8001)` (AP200, AP2500, TopScan).
+    /// `SET_CONFIG J1962_PINS (0x8001)` (AP200, AP2500, TopScan; FINDINGS F-060, F-065).
     /// False: fixed OBD routing; an application's J1962_PINS is accepted and not sent.
     pub pin_mux: bool,
-    /// True when firmware binds the hardware pin driver once per `Connect` and uses
+    /// True when firmware binds `[channel + 0x178]` once per `Connect` and uses
     /// bits `16..23` of `J1962_PINS` as an optional 3rd K-line pin rather than
-    /// Autel's `0xFFFF_0000` clear-pins flag (TopScan). False: Autel in-place
-    /// re-mux via `0xFFFF_0000 | pins`.
+    /// Autel's `0xFFFF_0000` clear-pins flag (TopScan `0x08036992`/`0x08047220`,
+    /// FINDINGS F-065). False: Autel in-place re-mux via `0xFFFF_0000 | pins`
+    /// (`0x08024FF4`, FINDINGS F-060).
     pub remux_reopens_channel: bool,
     /// Checksum mode, frames without a length byte (ISO9141 OBD): true when
     /// the firmware always strips the RX checksum, so the driver always
-    /// restores it (TopScan). False: the firmware may keep it, so the restore
-    /// detects an existing one (AP200/AP2500).
+    /// restores it (TopScan, FINDINGS F-041/F-043). False: the firmware may
+    /// keep it, so the restore detects an existing one (AP200: kept in the
+    /// 2026-11-14 car run, stripped in an older capture).
     pub rx_unframed_checksum_stripped: bool,
     /// True when `WriteMsgs` carries `[1, timeout_ms, record]` instead of
     /// Autel's `[0x8000_0000 | n, timeout_ms, record]`.
@@ -359,6 +364,20 @@ pub struct DeviceProfile {
     /// Bluetooth list, used by the native RFCOMM transport. Empty when the
     /// device has no Bluetooth path.
     pub bt_hints: &'static [&'static str],
+    /// Per-channel MCU `FLOW_CONTROL_FILTER` capacity (FINDINGS F-069).
+    pub max_flow_control_filters: u32,
+    /// Per-channel MCU `PASS_FILTER` capacity (FINDINGS F-069).
+    pub max_pass_filters: u32,
+    /// Per-channel MCU `BLOCK_FILTER` capacity (FINDINGS F-069).
+    pub max_block_filters: u32,
+    /// Per-channel MCU periodic message capacity (FINDINGS F-069).
+    pub max_periodic_msgs: u32,
+    /// Total simultaneous physical hardware channel slots on the MCU (FINDINGS F-069).
+    pub max_hw_channels: u32,
+    /// Independent physical CAN controllers (FINDINGS F-069).
+    pub max_can_controllers: u32,
+    /// Pin pair hardwired to `CAN0` when `max_can_controllers >= 2` (TopScan `0x060E`).
+    pub dedicated_can0_pins: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,9 +425,17 @@ pub const AP200_PROFILE: DeviceProfile = DeviceProfile {
         j2534_spec::protocol::J1850PWM,
         j2534_spec::protocol::J1850PWM_PS,
     ],
-    // Bluetooth names: `AP-<serial>` (e.g. AP-DEMO00000001), "autel", older
+    // Bluetooth names: `AP-<serial>` (e.g. AP-000000000001), "autel", older
     // units "AP200". `^` = name starts with (see `bt_name_matches`).
     bt_hints: &["^ap-", "autel", "ap200", "maxiflash"],
+    // Proven from AP2500 V1.05 firmware disassembly (FINDINGS F-069).
+    max_flow_control_filters: 16,
+    max_pass_filters: 10,
+    max_block_filters: 10,
+    max_periodic_msgs: 5,
+    max_hw_channels: 3,
+    max_can_controllers: 1,
+    dedicated_can0_pins: None,
 };
 
 fn ap200_post_connect(wire: u32) -> Vec<(u32, u32)> {
@@ -439,8 +466,9 @@ pub fn is_kline_plain(wire: u32) -> bool {
 }
 
 /// No SET_CONFIGs after `Connect`. The TopScan uses this: plain J2534-1 IDs
-/// (`1..6`) auto-bind standard OBD pins inside `Connect`, while `_PS` IDs
-/// (`0x8000..0x8012`) wait for the caller's `SET_CONFIG(J1962_PINS)`.
+/// (`1..6`) auto-bind standard OBD pins inside `Connect` (`0x080359BA` /
+/// `0x08045CCE`, FINDINGS F-037), while `_PS` IDs (`0x8000..0x8008`) wait for
+/// the caller's `SET_CONFIG(J1962_PINS)` (FINDINGS F-065).
 pub fn no_post_connect(_wire: u32) -> Vec<(u32, u32)> {
     Vec::new()
 }
@@ -495,15 +523,26 @@ pub const TOPSCAN_PROFILE: DeviceProfile = DeviceProfile {
         j2534_spec::protocol::J1850PWM_PS,
     ],
     bt_hints: &["jv11", "topscan", "artidiag"],
+    // Proven from TopScan V1.63 firmware disassembly (FINDINGS F-069).
+    max_flow_control_filters: 32,
+    max_pass_filters: 20,
+    max_block_filters: 20,
+    max_periodic_msgs: 10,
+    max_hw_channels: 3,
+    max_can_controllers: 2,
+    dedicated_can0_pins: Some(0x060E),
 };
 
-/// Autel AP2500. Identical to the AP200 on the wire: same handshake, `_PS`
-/// ProtocolIDs, `J1962_PINS` pin mux, and WriteMsgs header. Every wire field
-/// comes from [`AP200_PROFILE`]; only the identity differs. Onboard CAN FD is
-/// not present on the AP2500 (Autel's `0x8011`/`0x8012` require an external
-/// CAN-FD adapter module). Its ReadVersion string has the AP200's format
-/// (`<date> <time>  V1.05`), so it is distinguished by its Bluetooth name
-/// (`AP-25…`).
+/// Autel AP2500 (MaxiAP app). Identical to the AP200 on the wire: the
+/// MaxiAP app uses the AP200's handshake, `_PS` ProtocolIDs, `J1962_PINS`
+/// pin mux and WriteMsgs header (FINDINGS F-047), through the same Autel
+/// host library, and our AP200 vehicle suite passes on it unchanged (F-049).
+/// So every wire field comes from [`AP200_PROFILE`]; only the identity
+/// differs. Its firmware platform is the TopScan's (F-050), which doesn't
+/// change the wire profile. CAN FD (`0x8011`/`0x8012`, F-051) is not in
+/// `protocols` until it's shown on the adapter (T-058). Its ReadVersion string has
+/// the AP200's format (`<date> <time>  V1.05`), so it's told apart by its
+/// Bluetooth name (`AP-25…`), not by detection.
 pub const AP2500_PROFILE: DeviceProfile = DeviceProfile {
     name: "ap2500",
     label: "AP2500",
@@ -871,14 +910,14 @@ impl LiveLink {
 
     /// Native macOS Bluetooth RFCOMM transport (TopScan and any SPP device
     /// whose profile carries `bt_hints`). `addr` is either a bare MAC
-    /// address (`AA:BB:CC:...`) or `mac;tty` where `tty` is the phantom
+    /// address (`78:5E:E8:...`) or `mac;tty` where `tty` is the phantom
     /// `/dev/cu.*` port to open first (that is what raises the baseband
     /// link on macOS).
     #[cfg(target_os = "macos")]
     fn open_rfcomm(addr: &str, spec: WireSpec, hints: &[&str]) -> BackendResult<LiveLink> {
         let (mac, tty) = match addr.split_once(';') {
-            Some((m, t)) => (Some(m.to_string()), Some(std::path::PathBuf::from(t))),
-            None if addr.contains(':') => (Some(addr.to_string()), None),
+            Some((m, t)) => (Some(m.replace('-', ":")), Some(std::path::PathBuf::from(t))),
+            None if addr.contains(':') || addr.contains('-') => (Some(addr.replace('-', ":")), None),
             None => (None, None), // no MAC: discover by profile hints
         };
         let link = rfcomm::open(mac, tty, hints, spec)?;
@@ -910,7 +949,7 @@ impl LiveLink {
         timeout: Duration,
     ) -> BackendResult<Frame> {
         if is_firmware_command(call_kind, opcode) {
-            return Err(BackendError::NotSupported("firmware commands are never sent"));
+            return Err(BackendError::NotSupported("firmware commands are never sent (FINDINGS F-009, F-048)"));
         }
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         *self.last_activity.lock().unwrap() = Instant::now();
@@ -961,7 +1000,7 @@ impl LiveLink {
         // The caller holds the turn lock, so no other request is in flight:
         // anything still queued is an orphan (a reply that arrived after its
         // request timed out, or a stray frame). Drop it so it can't pile up
-        // or be mistaken for this request's reply.
+        // or be mistaken for this request's reply (ISSUES I-002).
         let orphans: Vec<Frame> = self.rx.lock().unwrap().drain(..).collect();
         if rpc_trace {
             for f in &orphans {
@@ -1093,97 +1132,228 @@ struct RxShared {
     gate: Mutex<()>,
 }
 
-struct RxPump {
+#[derive(Clone)]
+struct RxChannelSlot {
+    channel: u32,
+    caller_proto: u32,
+    restore_checksum: Option<bool>,
     shared: Arc<RxShared>,
+}
+
+/// Single cooperative background RX scheduler polling all active physical
+/// channels round-robin over the one Bluetooth RFCOMM link (T-081 Phase 2).
+///
+/// With 1 open physical channel, timing is identical to the previous single-
+/// channel reader; with 2–3 open channels (e.g. TopScan `CAN0` + `CAN1` or
+/// `CAN` + `K-Line`), one thread eliminates inter-thread link contention while
+/// keeping per-channel `gate` isolation for `clear_rx`, `five_baud_init`, and
+/// TopScan pin-remux reopens.
+struct RxScheduler {
+    slots: Arc<Mutex<Vec<RxChannelSlot>>>,
+    wake: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl RxPump {
-    fn spawn(
-        link: Arc<LiveLink>,
-        spec: WireSpec,
+impl RxScheduler {
+    fn spawn(link: Arc<LiveLink>, spec: WireSpec) -> RxScheduler {
+        let slots = Arc::new(Mutex::new(Vec::<RxChannelSlot>::new()));
+        let wake = Arc::new(Condvar::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sl, wk, st) = (slots.clone(), wake.clone(), stop.clone());
+        let handle = thread::spawn(move || run_rx_scheduler(&link, &spec, &sl, &wk, &st));
+        RxScheduler {
+            slots,
+            wake,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn add_channel(
+        &self,
         channel: u32,
         caller_proto: u32,
         restore_checksum: Option<bool>,
-    ) -> RxPump {
+    ) -> Arc<RxShared> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slots.iter().find(|s| s.channel == channel) {
+            return existing.shared.clone();
+        }
         let shared = Arc::new(RxShared {
-            state: Mutex::new(RxState { queue: VecDeque::new(), dead: false }),
+            state: Mutex::new(RxState {
+                queue: VecDeque::new(),
+                dead: false,
+            }),
             ready: Condvar::new(),
             gate: Mutex::new(()),
         });
-        let stop = Arc::new(AtomicBool::new(false));
-        let (sh, st) = (shared.clone(), stop.clone());
-        let handle = thread::spawn(move || {
-            run_rx_pump(&link, &spec, channel, caller_proto, restore_checksum, &sh, &st)
+        slots.push(RxChannelSlot {
+            channel,
+            caller_proto,
+            restore_checksum,
+            shared: shared.clone(),
         });
-        RxPump { shared, stop, handle: Some(handle) }
+        drop(slots);
+        self.wake.notify_all();
+        shared
+    }
+
+    fn get_shared(&self, channel: u32) -> Option<Arc<RxShared>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|s| s.channel == channel)
+            .map(|s| s.shared.clone())
+    }
+
+    #[cfg(test)]
+    fn has_channels(&self) -> bool {
+        !self.slots.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn remove_channel(&self, channel: u32) {
+        let removed = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .position(|s| s.channel == channel)
+                .map(|i| slots.remove(i))
+        };
+        if let Some(slot) = removed {
+            // Wait for any in-flight READ_MSGS poll on this channel to finish
+            // before the caller sends PassThruDisconnect.
+            let _gate = slot.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 }
 
-impl Drop for RxPump {
+impl Drop for RxScheduler {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-fn run_rx_pump(
+fn run_rx_scheduler(
     link: &LiveLink,
     spec: &WireSpec,
-    channel: u32,
-    caller_proto: u32,
-    restore_checksum: Option<bool>,
-    shared: &RxShared,
+    slots: &Mutex<Vec<RxChannelSlot>>,
+    wake: &Condvar,
     stop: &AtomicBool,
 ) {
     let payload = read_msgs_payload(PUMP_WAIT_MS);
+    let mut cursor: usize = 0;
     while !stop.load(Ordering::SeqCst) {
-        let pause = {
-            let _gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot: Vec<RxChannelSlot> = {
+            let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_empty() && !stop.load(Ordering::SeqCst) {
+                guard = wake
+                    .wait_timeout(guard, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            guard.clone()
+        };
+
+        let n = snapshot.len();
+        if n == 0 {
+            continue;
+        }
+        let start = cursor % n;
+        let mut any_msgs = false;
+        let mut any_error = false;
+        let mut any_polled = false;
+
+        for offset in 0..n {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let slot = &snapshot[(start + offset) % n];
+            // Non-blocking gate check so a channel paused for `five_baud_init`
+            // or `clear_rx` doesn't block polling sibling channels.
+            let Ok(_gate) = slot.shared.gate.try_lock() else {
+                continue;
+            };
+            // Re-check membership after acquiring the gate in case
+            // `remove_channel` raced with our snapshot.
+            let still_active = slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s.channel == slot.channel);
+            if !still_active {
+                continue;
+            }
+            any_polled = true;
             match link.request(
                 spec,
-                channel,
+                slot.channel,
                 kind::J2534,
                 cmd::READ_MSGS,
                 &payload,
                 Duration::from_millis(PUMP_WAIT_MS as u64 + 500),
             ) {
                 Ok(reply) => {
-                    let (msgs, _) = decode_read_reply(&reply, caller_proto, restore_checksum);
+                    let (msgs, _) =
+                        decode_read_reply(&reply, slot.caller_proto, slot.restore_checksum);
                     if msgs.is_empty() {
-                        Some(if reply.kind_or_status == 0x10 || reply.kind_or_status == 0 {
-                            PUMP_IDLE_SLEEP
-                        } else {
-                            PUMP_ERROR_SLEEP
-                        })
+                        if reply.kind_or_status != 0x10 && reply.kind_or_status != 0 {
+                            any_error = true;
+                        }
                     } else {
-                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        any_msgs = true;
+                        let mut st = slot
+                            .shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         st.queue.extend(msgs);
                         while st.queue.len() > RX_QUEUE_CAP {
                             st.queue.pop_front();
                         }
                         drop(st);
-                        shared.ready.notify_all();
-                        None // more may be waiting: poll again straight away
+                        slot.shared.ready.notify_all();
                     }
                 }
-                Err(BackendError::Timeout) => Some(PUMP_ERROR_SLEEP),
+                Err(BackendError::Timeout) => {
+                    any_error = true;
+                }
                 Err(_) => {
-                    shared.state.lock().unwrap_or_else(|e| e.into_inner()).dead = true;
-                    shared.ready.notify_all();
+                    // Underlying Bluetooth / socket link died: wake all waiters.
+                    let all = slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    for s in &all {
+                        s.shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .dead = true;
+                        s.shared.ready.notify_all();
+                    }
                     return;
                 }
             }
-        };
-        if let Some(d) = pause {
-            thread::sleep(d);
+        }
+        cursor = (start + 1) % n;
+
+        if !any_msgs {
+            let pause = if !any_polled || !any_error {
+                PUMP_IDLE_SLEEP
+            } else {
+                PUMP_ERROR_SLEEP
+            };
+            thread::sleep(pause);
         }
     }
 }
@@ -1234,30 +1404,69 @@ fn parse_get_config_reply(reply: &Frame, param: u32) -> Option<u32> {
 // Backend
 // ---------------------------------------------------------------------------
 
-pub struct Ap200Backend {
+/// Hardware filter recorded on a channel so it can be replayed across internal
+/// firmware channel reopens (Autel `0x8002` 5-baud init, TopScan `J1962_PINS` remux).
+#[derive(Clone, Debug)]
+struct TrackedFilter {
+    caller_hw_id: u32,
+    current_fw_id: u32,
+    filter_type: u32,
+    mask: Vec<u8>,
+    pattern: Vec<u8>,
+    flow_control: Vec<u8>,
+    tx_flags: u32,
+}
+
+/// Hardware periodic message recorded on a channel for replay across internal
+/// firmware channel reopens (TopScan `J1962_PINS` remux).
+#[derive(Clone, Debug)]
+struct TrackedPeriodic {
+    caller_hw_id: u32,
+    current_fw_id: u32,
+    msg: Msg,
+    interval_ms: u32,
+}
+
+/// Generic byte stream accepted by [`J2534RpcBackend::with_io_transport`].
+pub trait IoStream: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> IoStream for T {}
+
+type IoFactory = Box<dyn Fn() -> BackendResult<Box<dyn IoStream>> + Send>;
+
+pub struct J2534RpcBackend {
     spec: WireSpec,
     link: Option<Arc<LiveLink>>,
     /// Maps channel handle -> (BackendChannel, caller_protocol_id, wire_protocol_id)
     channels: HashMap<u32, (BackendChannel, u32, u32)>,
-    /// Per-channel `(connect_flags, data_rate, bound_j1962_pins_low16)` so:
-    /// - Autel's `0x8002` 5-baud descriptor preserves baud rate and J1962 pin
-    ///   routing instead of resetting to 10,400 / Pin 7+15, and
-    /// - `remux_reopens_channel` profiles (TopScan) track whether firmware has
-    ///   bound the channel's hardware driver yet (`None` on `_PS` until
-    ///   `SET_CONFIG(J1962_PINS)`).
-    channel_kline_cfg: HashMap<u32, (u32, u32, Option<u16>)>,
+    /// Per-channel `(connect_flags, data_rate, bound_j1962_pins_24bit)` so:
+    /// - Autel's `0x8002` 5-baud descriptor (`0x080234AC`) preserves baud rate
+    ///   and J1962 pin routing instead of resetting to 10,400 / Pin 7+15, and
+    /// - `remux_reopens_channel` profiles (TopScan `V1.63`, FINDINGS F-065) track
+    ///   whether firmware has bound `[channel + 0x178]` yet (`None` on `_PS`
+    ///   until `SET_CONFIG(J1962_PINS)`), including optional bits `16..23` pin3.
+    channel_kline_cfg: HashMap<u32, (u32, u32, Option<u32>)>,
+    /// Caller-explicit `SET_CONFIG` `(param, value)` pairs per channel (excluding
+    /// `J1962_PINS`), in caller order. Preserved across `five_baud_init` (I-032)
+    /// and TopScan `remux_reopens_channel` / deferred `_PS` pin binding (I-034).
+    channel_explicit_configs: HashMap<u32, Vec<(u32, u32)>>,
+    /// Active hardware filters per channel, replayed across internal reopens.
+    channel_filters: HashMap<u32, Vec<TrackedFilter>>,
+    /// Active hardware periodic messages per channel, replayed across remux reopens.
+    channel_periodics: HashMap<u32, Vec<TrackedPeriodic>>,
     /// K-line channels opened without `ISO9141_NO_CHECKSUM`: the firmware
     /// verifies and strips the checksum on RX, so we must put it back.
     kline_checksum_channels: HashSet<u32>,
     /// K-line channels opened without `ISO9141_NO_CHECKSUM` where the host
     /// must append the TX checksum in `transmit`. On `ISO14230_PS` (`0x8003`),
-    /// firmware validates `DataSize == hdr + payload` (without checksum) and
-    /// appends the checksum in firmware unless `FiveBaudStyle::Autel`
-    /// `five_baud_init` has internally re-opened the channel with `0x0200`
+    /// `vt14230[+0xd8]` (`0x0803007F`) validates `DataSize == hdr + payload`
+    /// (without checksum) and `vt14230[+0x124]` (`0x08030A57`) appends the
+    /// checksum in firmware unless `FiveBaudStyle::Autel` `five_baud_init`
+    /// (`0x080234AC`) has re-opened the firmware channel with `0x0200`
     /// (`ISO9141_NO_CHECKSUM`).
     kline_tx_checksum_channels: HashSet<u32>,
-    /// Background RX readers, one per open channel (absent when disabled).
-    rx_pumps: HashMap<u32, RxPump>,
+    /// Single cooperative background RX scheduler polling all open physical
+    /// channels round-robin (absent when `VCIBRIDGE_RX_PUMP=off`).
+    rx_scheduler: Option<RxScheduler>,
     /// `VCIBRIDGE_RX_PUMP=off` falls back to polling the adapter inside
     /// `receive`, as the driver did before the background reader existed.
     use_rx_pump: bool,
@@ -1274,6 +1483,10 @@ pub struct Ap200Backend {
     /// socket). When set, it is the only transport: no daemon, no fallback.
     #[cfg(unix)]
     stream_transport: Option<std::os::unix::net::UnixStream>,
+    /// Generic cross-platform byte-stream factory (used by desktop
+    /// `vcibridge-manager` to bridge its hardware transport into the single
+    /// engine state machine without split-brain proxying, T-079).
+    io_transport: Option<(IoFactory, bool)>,
 }
 
 /// ISO 9141 / ISO 14230 additive checksum (sum of all bytes mod 256).
@@ -1320,7 +1533,7 @@ pub fn restore_kline_checksum(msg: &mut Msg) {
 
 /// [`restore_kline_checksum`] with the profile's knowledge: when
 /// `unframed_always_stripped`, frames without a length byte always get the
-/// checksum appended (avoiding the 1-in-256 coincidence ambiguity).
+/// checksum appended (no 1-in-256 guess, ISSUES I-018).
 pub fn restore_kline_checksum_for(msg: &mut Msg, unframed_always_stripped: bool) {
     let n = msg.data.len();
     if n == 0 {
@@ -1336,10 +1549,10 @@ pub fn restore_kline_checksum_for(msg: &mut Msg, unframed_always_stripped: bool)
         }
     } else if !unframed_always_stripped && n > 1 && msg.data[n - 1] == kline_checksum(&msg.data[..n - 1]) {
         // No length field (ISO9141 OBD frames): the AP200 leaves the checksum
-        // in, while the TopScan strips it. A valid trailing checksum means
-        // it's already there. (Profiles that always strip skip this check to
-        // avoid the 1-in-256 coincidence where the last data byte equals the
-        // checksum of the preceding bytes.)
+        // in, the TopScan strips it (FINDINGS F-041/F-043). A valid trailing
+        // checksum means it's already there. (A stripped frame whose last
+        // byte happens to equal the checksum, 1 in 256, isn't restored; profiles
+        // that always strip skip this check, ISSUES I-018.)
         msg.extra_data_index = (n - 1) as u32;
         return;
     }
@@ -1348,16 +1561,19 @@ pub fn restore_kline_checksum_for(msg: &mut Msg, unframed_always_stripped: bool)
     msg.data.push(cs);
 }
 
-impl Default for Ap200Backend {
+impl Default for J2534RpcBackend {
     fn default() -> Self {
-        Ap200Backend {
+        J2534RpcBackend {
             spec: WireSpec::default(),
             link: None,
             channels: HashMap::new(),
             channel_kline_cfg: HashMap::new(),
+            channel_explicit_configs: HashMap::new(),
+            channel_filters: HashMap::new(),
+            channel_periodics: HashMap::new(),
             kline_checksum_channels: HashSet::new(),
             kline_tx_checksum_channels: HashSet::new(),
-            rx_pumps: HashMap::new(),
+            rx_scheduler: None,
             use_rx_pump: rx_pump_enabled(),
             next_channel: 0x83EE_7DE0,
             firmware_version: "V2.06".into(),
@@ -1371,6 +1587,7 @@ impl Default for Ap200Backend {
                 .filter(|v| v.starts_with("rfcomm://")),
             #[cfg(unix)]
             stream_transport: None,
+            io_transport: None,
         }
     }
 }
@@ -1419,21 +1636,50 @@ pub fn profile_for_bt_name(name: &str) -> Option<&'static DeviceProfile> {
     PROFILES.iter().copied().find(|p| bt_name_matches(name, p.bt_hints))
 }
 
+/// Filter paired Bluetooth `(mac, name)` entries to those owned by `profile`
+/// using full [`profile_for_bt_name`] precedence so a more specific profile
+/// (e.g. `AP-25*` for AP2500) is never stolen by a broader hint (`^ap-` for AP200).
+pub fn filter_bt_macs_for_profile(
+    profile: &DeviceProfile,
+    paired: &[(String, String)],
+) -> Vec<String> {
+    let known = PROFILES.iter().any(|p| p.name == profile.name);
+    paired
+        .iter()
+        .filter(|(_, name)| {
+            if known {
+                profile_for_bt_name(name).map(|p| p.name) == Some(profile.name)
+            } else {
+                bt_name_matches(name, profile.bt_hints)
+            }
+        })
+        .map(|(addr, _)| addr.clone())
+        .collect()
+}
+
+/// Discover paired macOS Bluetooth MAC addresses belonging to `profile`,
+/// respecting [`profile_for_bt_name`] specificity.
+#[cfg(target_os = "macos")]
+pub fn discover_macos_macs_for_profile(profile: &DeviceProfile) -> Vec<String> {
+    let paired = rfcomm::paired_devices();
+    filter_bt_macs_for_profile(profile, &paired)
+}
+
 /// Identify the adapter from its ReadVersion string. Only positive matches:
 /// the TopScan reports `TopScanV9 <date> V1.63` (bootloader: `... V1.32`)
-/// whichever Open handshake was used; the AP200 reports a
+/// whichever Open handshake was used (FINDINGS F-039); the AP200 reports a
 /// bare `<date> <time>  V2.06`, so anything else keeps the configured profile.
 pub fn detect_profile(version: &str) -> Option<DeviceProfile> {
     version.trim_start().starts_with("TopScan").then(|| TOPSCAN_PROFILE.clone())
 }
 
-impl Ap200Backend {
+impl J2534RpcBackend {
     /// Switch to the profile the adapter identifies as, if it differs from
     /// the configured one. Lets the production DLL (which starts with the
-    /// AP200 profile) drive a TopScan held by the manager using the TopScan
-    /// profile. The Open already sent is fine because the TopScan accepts the
-    /// Autel handshake. A profile with the same name (e.g. an `--ab` variant)
-    /// is kept as is.
+    /// AP200 profile) drive a TopScan held by the manager without sending it
+    /// AP200 ProtocolIDs (FINDINGS F-040). The Open already sent is fine: the
+    /// TopScan accepts the AP200 handshake (F-039). A profile with the same
+    /// name (e.g. an `--ab` variant) is kept as is.
     fn apply_detected_profile(&mut self, version: &str) {
         if let Some(p) = detect_profile(version) {
             if p.name != self.profile.name {
@@ -1448,15 +1694,15 @@ impl Ap200Backend {
 
     /// Open the hardware link directly (no manager), the same way for every
     /// adapter. On macOS, find the paired device by the profile's Bluetooth
-    /// name hints and open native RFCOMM channel 1 (macOS `/dev/cu.*` ttys are
-    /// unreliable or phantom for SPP adapters). Otherwise, or if that fails,
-    /// use the SPP serial port.
-    /// Note: native RFCOMM delivers RX on the main dispatch queue, so a direct
-    /// host process must pump the main run loop.
+    /// name hints and open native RFCOMM channel 1 (proven on the AP200 and
+    /// the TopScan; the `/dev/cu.*` ttys are unreliable or phantom, FINDINGS
+    /// F-035/F-042). Otherwise, or if that fails, use the SPP serial port.
+    /// Note: native RFCOMM delivers RX on the main dispatch queue, so the host
+    /// process must pump the main run loop (ISSUES I-017).
     fn direct_hw_link(&self) -> BackendResult<LiveLink> {
         #[cfg(target_os = "macos")]
         if !self.profile.bt_hints.is_empty() && std::env::var("VCIBRIDGE_PORT").is_err() {
-            if let Some(mac) = rfcomm::discover(self.profile.bt_hints) {
+            for mac in discover_macos_macs_for_profile(&self.profile) {
                 if let Ok(l) = LiveLink::open_rfcomm(&mac, self.spec.clone(), self.profile.bt_hints) {
                     return Ok(l);
                 }
@@ -1490,16 +1736,16 @@ impl Ap200Backend {
     }
 
     pub fn with_spec(spec: WireSpec) -> Self {
-        Ap200Backend {
+        J2534RpcBackend {
             spec,
             ..Default::default()
         }
     }
 
     /// Build the backend for a non-AP200 device sharing the same wire
-    /// protocol (e.g. `Ap200Backend::with_profile(TOPSCAN_PROFILE)`).
+    /// protocol (e.g. `J2534RpcBackend::with_profile(TOPSCAN_PROFILE)`).
     pub fn with_profile(profile: DeviceProfile) -> Self {
-        Ap200Backend {
+        J2534RpcBackend {
             firmware_version: profile.fw_version_hint.into(),
             profile,
             ..Default::default()
@@ -1547,9 +1793,24 @@ impl Ap200Backend {
         self.stream_transport = Some(stream);
         self
     }
-    /// Spawn the background `RxPump` for `id` if enabled and not yet running.
+
+    /// Use a custom cross-platform byte-stream factory as the sole transport
+    /// (no daemon probing, no fallback). `owns_hw_link` controls whether
+    /// `J2534RpcBackend` spawns its own 3 s idle keepalive thread.
+    pub fn with_io_transport<F, S>(mut self, owns_hw_link: bool, factory: F) -> Self
+    where
+        F: Fn() -> BackendResult<S> + Send + 'static,
+        S: std::io::Read + std::io::Write + Send + 'static,
+    {
+        self.io_transport = Some((
+            Box::new(move || Ok(Box::new(factory()?) as Box<dyn IoStream>)),
+            owns_hw_link,
+        ));
+        self
+    }
+    /// Register `id` on the single cooperative `RxScheduler` if enabled.
     fn spawn_rx_pump_if_needed(&mut self, id: u32) {
-        if !self.use_rx_pump || self.rx_pumps.contains_key(&id) {
+        if !self.use_rx_pump {
             return;
         }
         let Some(&(_, caller_proto, _)) = self.channels.get(&id) else {
@@ -1562,15 +1823,200 @@ impl Ap200Backend {
             .kline_checksum_channels
             .contains(&id)
             .then_some(self.profile.rx_unframed_checksum_stripped);
-        self.rx_pumps.insert(
-            id,
-            RxPump::spawn(link, self.spec.clone(), id, caller_proto, restore_checksum),
-        );
+        let sched = self
+            .rx_scheduler
+            .get_or_insert_with(|| RxScheduler::spawn(link, self.spec.clone()));
+        let _ = sched.add_channel(id, caller_proto, restore_checksum);
+    }
+
+    fn rx_shared(&self, id: u32) -> Option<Arc<RxShared>> {
+        self.rx_scheduler.as_ref().and_then(|s| s.get_shared(id))
+    }
+
+    /// Record a caller-explicit `SET_CONFIG` `(param, value)` pair on `channel_id`,
+    /// preserving insertion order and updating in place on repeat writes.
+    fn record_explicit_config(&mut self, channel_id: u32, param: u32, value: u32) {
+        let list = self.channel_explicit_configs.entry(channel_id).or_default();
+        if let Some(entry) = list.iter_mut().find(|(p, _)| *p == param) {
+            entry.1 = value;
+        } else {
+            list.push((param, value));
+        }
+    }
+
+    /// Append the K-line additive checksum when `channel_id` is in host TX
+    /// checksum mode (`ISO9141` without `ISO9141_NO_CHECKSUM`, or `ISO14230`
+    /// after Autel's `0x8002` 5-baud reopen). Shared by `transmit` and
+    /// `start_periodic_msg` (ISSUES I-035).
+    fn prepare_kline_tx_msg(&self, channel_id: u32, wm: &mut Msg) {
+        if self.kline_tx_checksum_channels.contains(&channel_id) {
+            let n = wm.data.len();
+            let has_cs = n > 1 && wm.data[n - 1] == kline_checksum(&wm.data[..n - 1]);
+            if n > 0 && !has_cs {
+                let c = kline_checksum(&wm.data);
+                wm.data.push(c);
+                // As in the vendor captures: index = data size incl. checksum.
+                wm.extra_data_index = wm.data.len() as u32;
+            }
+        }
+    }
+
+    fn send_set_config_raw(
+        &self,
+        link: &LiveLink,
+        channel_id: u32,
+        param: u32,
+        wire_value: u32,
+    ) -> BackendResult<()> {
+        let mut p = [0u8; 12];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&param.to_le_bytes());
+        p[8..12].copy_from_slice(&wire_value.to_le_bytes());
+        let reply = link.request(
+            &self.spec,
+            channel_id,
+            kind::IOCTL,
+            cmd::IOCTL_SET_CONFIG,
+            &p,
+            Duration::from_secs(1),
+        )?;
+        if reply.kind_or_status != 0 {
+            return Err(BackendError::Failed(format!(
+                "SET_CONFIG(0x{param:x}=0x{wire_value:x}) status 0x{:x}",
+                reply.kind_or_status
+            )));
+        }
+        Ok(())
+    }
+
+    fn send_filter_raw(
+        &self,
+        link: &LiveLink,
+        channel_id: u32,
+        wire_proto: u32,
+        filter_type: u32,
+        mask: &[u8],
+        pattern: &[u8],
+        flow_control: &[u8],
+        tx_flags: u32,
+    ) -> BackendResult<Option<u32>> {
+        // Forward caller/engine `tx_flags` verbatim (audit M-2: persona
+        // `force_iso15765_fc_pad` is applied in `engine.rs`, so strict
+        // standard-j2534-2 callers can also create unpadded ISO-TP filters).
+        let mk_msg = |bytes: &[u8]| {
+            let mut m = Msg::new(wire_proto, bytes.to_vec());
+            m.tx_flags = tx_flags;
+            // Align-4 records for every adapter. The TopScan app pads the
+            // data area to 12 bytes, but align-4 works (FINDINGS F-037).
+            encode_wire_msg(&m)
+        };
+        let mut p = Vec::with_capacity(140);
+        p.extend_from_slice(&filter_type.to_le_bytes());
+        p.extend_from_slice(&mk_msg(mask));
+        p.extend_from_slice(&mk_msg(pattern));
+        if filter_type == j2534_spec::filter::FLOW_CONTROL_FILTER && !flow_control.is_empty() {
+            p.extend_from_slice(&mk_msg(flow_control));
+        }
+        let reply = link.request(
+            &self.spec,
+            channel_id,
+            kind::J2534,
+            cmd::START_MSG_FILTER,
+            &p,
+            Duration::from_secs(1),
+        )?;
+        if reply.kind_or_status != 0 {
+            return Err(BackendError::Failed(format!(
+                "PassThruStartMsgFilter status 0x{:x}",
+                reply.kind_or_status
+            )));
+        }
+        let fid = if reply.payload.len() >= 4 {
+            Some(u32::from_le_bytes(reply.payload[0..4].try_into().unwrap()))
+        } else {
+            None
+        };
+        Ok(fid)
+    }
+
+    fn send_periodic_raw(
+        &self,
+        link: &LiveLink,
+        channel_id: u32,
+        wire_proto: u32,
+        msg: &Msg,
+        interval_ms: u32,
+    ) -> BackendResult<Option<u32>> {
+        let mut wm = msg.clone();
+        wm.protocol_id = wire_proto;
+        self.prepare_kline_tx_msg(channel_id, &mut wm);
+        let mut p = Vec::with_capacity(64);
+        p.extend_from_slice(&interval_ms.to_le_bytes());
+        p.extend_from_slice(&encode_wire_msg(&wm));
+        let reply = link.request(
+            &self.spec,
+            channel_id,
+            kind::J2534,
+            cmd::START_PERIODIC_MSG,
+            &p,
+            Duration::from_secs(1),
+        )?;
+        if reply.kind_or_status != 0 {
+            return Err(BackendError::Failed(format!(
+                "PassThruStartPeriodicMsg status 0x{:x}",
+                reply.kind_or_status
+            )));
+        }
+        let pid = if reply.payload.len() >= 4 {
+            Some(u32::from_le_bytes(reply.payload[0..4].try_into().unwrap()))
+        } else {
+            Some(1)
+        };
+        Ok(pid)
+    }
+
+    fn replay_filters(&mut self, link: &LiveLink, channel_id: u32, wire_proto: u32) {
+        let Some(filters) = self.channel_filters.get(&channel_id).cloned() else {
+            return;
+        };
+        let mut updated = Vec::with_capacity(filters.len());
+        for mut f in filters {
+            if let Ok(Some(new_fid)) = self.send_filter_raw(
+                link,
+                channel_id,
+                wire_proto,
+                f.filter_type,
+                &f.mask,
+                &f.pattern,
+                &f.flow_control,
+                f.tx_flags,
+            ) {
+                f.current_fw_id = new_fid;
+            }
+            updated.push(f);
+        }
+        self.channel_filters.insert(channel_id, updated);
+    }
+
+    fn replay_periodics(&mut self, link: &LiveLink, channel_id: u32, wire_proto: u32) {
+        let Some(periodics) = self.channel_periodics.get(&channel_id).cloned() else {
+            return;
+        };
+        let mut updated = Vec::with_capacity(periodics.len());
+        for mut per in periodics {
+            if let Ok(Some(new_pid)) =
+                self.send_periodic_raw(link, channel_id, wire_proto, &per.msg, per.interval_ms)
+            {
+                per.current_fw_id = new_pid;
+            }
+            updated.push(per);
+        }
+        self.channel_periodics.insert(channel_id, updated);
     }
 
     /// Ensure a `_PS` channel whose hardware driver stays unbound until
-    /// `SET_CONFIG(J1962_PINS)` (TopScan) has default OBD pins bound before
-    /// running channel I/O or `FIVE_BAUD_INIT`.
+    /// `SET_CONFIG(J1962_PINS)` (TopScan `V1.63`, FINDINGS F-040/F-065) has
+    /// default OBD pins bound before running channel I/O or `FIVE_BAUD_INIT`.
     fn ensure_channel_pinned(&mut self, channel: BackendChannel) -> BackendResult<()> {
         let needs_default = matches!(
             self.channel_kline_cfg.get(&channel.0),
@@ -1597,26 +2043,45 @@ impl Ap200Backend {
     }
 }
 
-impl VciBackend for Ap200Backend {
+impl VciBackend for J2534RpcBackend {
     fn info(&self) -> BackendInfo {
         BackendInfo {
             name: self.profile.name.into(),
             description: format!("{} ({})", self.profile.description, device_serial()),
             firmware_version: self.firmware_version.clone(),
             protocols: self.profile.protocols.to_vec(),
+            pin_mux: self.profile.pin_mux,
             stamps_rx_time: true,
+            max_flow_control_filters: self.profile.max_flow_control_filters,
+            max_pass_filters: self.profile.max_pass_filters,
+            max_block_filters: self.profile.max_block_filters,
+            max_periodic_msgs: self.profile.max_periodic_msgs,
+            max_hw_channels: self.profile.max_hw_channels,
+            max_can_controllers: self.profile.max_can_controllers,
+            dedicated_can0_pins: self.profile.dedicated_can0_pins,
         }
     }
 
     fn open(&mut self) -> BackendResult<()> {
-        #[cfg(unix)]
-        let stream_link = match &self.stream_transport {
-            Some(s) => Some(LiveLink::open_unix(s, self.spec.clone())?),
+        let io_link = match &self.io_transport {
+            Some((factory, owns_hw)) => {
+                let s = factory()?;
+                Some(LiveLink::over_socket(s, self.spec.clone(), *owns_hw))
+            }
             None => None,
+        };
+        #[cfg(unix)]
+        let stream_link = if io_link.is_some() {
+            None
+        } else {
+            match &self.stream_transport {
+                Some(s) => Some(LiveLink::open_unix(s, self.spec.clone())?),
+                None => None,
+            }
         };
         #[cfg(not(unix))]
         let stream_link: Option<LiveLink> = None;
-        let link = if let Some(l) = stream_link {
+        let link = if let Some(l) = io_link.or(stream_link) {
             l
         } else if let Some(addr) = self.transport_override.clone() {
             // Explicit transport: no daemon probing, no fallback — a missing
@@ -1743,7 +2208,8 @@ impl VciBackend for Ap200Backend {
                 if self.profile.firmware_status && reply.kind_or_status == 1 {
                     return Err(BackendError::Failed(format!(
                         "{} is in its bootloader (ReadVersion status 1, version {:?}). \
-                         Restore application firmware with the vendor app before connecting.",
+                         Restore the application firmware first: see \
+                         docs/TOPSCAN_FIRMWARE_RESTORE.md",
                         self.profile.name, self.firmware_version
                     )));
                 }
@@ -1775,10 +2241,15 @@ impl VciBackend for Ap200Backend {
             stop.store(true, Ordering::SeqCst);
             let _ = h.join();
         }
-        self.rx_pumps.clear(); // joins each reader; they hold link clones
+        if let Some(mut sched) = self.rx_scheduler.take() {
+            sched.stop(); // joins the single reader; it holds a link clone
+        }
         self.link = None;
         self.channels.clear();
         self.channel_kline_cfg.clear();
+        self.channel_explicit_configs.clear();
+        self.channel_filters.clear();
+        self.channel_periodics.clear();
         self.kline_checksum_channels.clear();
         self.kline_tx_checksum_channels.clear();
     }
@@ -1819,7 +2290,7 @@ impl VciBackend for Ap200Backend {
         // Post-Connect configuration: AP200/AP2500 bind default `J1962_PINS`
         // immediately on `_PS` channels; TopScan auto-binds inside `Connect` for
         // plain `1..6` and leaves `_PS` unbound until `SET_CONFIG(J1962_PINS)`.
-        let mut bound_pins: Option<u16> = auto_bound_j1962_pins(wire_proto, flags);
+        let mut bound_pins: Option<u32> = auto_bound_j1962_pins(wire_proto, flags);
         for (param, mut value) in (self.profile.post_connect)(wire_proto) {
             if param == j2534_spec::config::J1962_PINS
                 && value == 0x070F
@@ -1831,7 +2302,7 @@ impl VciBackend for Ap200Backend {
                 value = 0x0700;
             }
             if param == j2534_spec::config::J1962_PINS && (value & 0xFFFF) != 0 {
-                bound_pins = Some((value & 0xFFFF) as u16);
+                bound_pins = Some(value & 0xFFFF);
             }
             let mut cfg = [0u8; 12];
             cfg[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -1852,16 +2323,19 @@ impl VciBackend for Ap200Backend {
             .insert(id, (flags, data_rate, bound_pins));
         let checksum_mode = (self.profile.is_kline)(wire_proto)
             && flags & j2534_spec::connect_flags::ISO9141_NO_CHECKSUM == 0;
-        // Checksum mode (no ISO9141_NO_CHECKSUM): firmware may strip the
-        // RX checksum, so the driver restores it as J2534 specifies.
+        // Checksum mode (no ISO9141_NO_CHECKSUM): both firmwares strip the
+        // RX checksum, so the driver restores it as J2534 specifies (DAS
+        // depends on it; FINDINGS F-041, F-043).
+        //
+        // On TX, both AP2500/AP200 (`0x08030A56`, shared by ISO9141_PS and
+        // ISO14230_PS) and TopScan append the checksum in firmware whenever
+        // `connect_flags & 0x0200 == 0`. Only Autel's `0x8002` 5-baud
+        // descriptor (`0x080234AC`, FINDINGS F-062) silently sets `0x0200` on
+        // the firmware channel, so `kline_tx_checksum_channels` is enabled
+        // there — never eagerly at `start_channel` (otherwise ISO9141 +
+        // FAST_INIT double-appends a checksum and corrupts Sprinter CR3 frames).
         if checksum_mode {
             self.kline_checksum_channels.insert(id);
-            if matches!(
-                wire_proto,
-                j2534_spec::protocol::ISO9141 | j2534_spec::protocol::ISO9141_PS
-            ) {
-                self.kline_tx_checksum_channels.insert(id);
-            }
         }
         // Only start polling `READ_MSGS` once the channel's pins are bound; on
         // un-pinned `_PS` channels (`bound_pins == None`), `set_config(J1962_PINS)`
@@ -1873,8 +2347,8 @@ impl VciBackend for Ap200Backend {
     }
 
     fn stop_channel(&mut self, channel: BackendChannel) -> BackendResult<()> {
-        if let Some(mut pump) = self.rx_pumps.remove(&channel.0) {
-            pump.stop();
+        if let Some(sched) = self.rx_scheduler.as_ref() {
+            sched.remove_channel(channel.0);
         }
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
         let _ = link.request(
@@ -1895,6 +2369,9 @@ impl VciBackend for Ap200Backend {
         )?;
         self.channels.remove(&channel.0);
         self.channel_kline_cfg.remove(&channel.0);
+        self.channel_explicit_configs.remove(&channel.0);
+        self.channel_filters.remove(&channel.0);
+        self.channel_periodics.remove(&channel.0);
         self.kline_checksum_channels.remove(&channel.0);
         self.kline_tx_checksum_channels.remove(&channel.0);
         Ok(())
@@ -1914,28 +2391,11 @@ impl VciBackend for Ap200Backend {
             .map(|(_, _, wp)| *wp)
             .ok_or_else(|| BackendError::InvalidParam("unknown channel".into()))?;
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-        // TX checksum mode: on ISO9141 (or after Autel 5-baud init, which
-        // internally re-opens the firmware channel with ISO9141_NO_CHECKSUM
-        // 0x0200), the host appends the K-line checksum.
-        // On ISO14230 / ISO14230_PS without Autel 5-baud init, firmware
-        // connect_flags still has NO_CHECKSUM == 0: firmware rejects
-        // host-appended checksums with 0x0A (ERR_INVALID_MSG) and appends the
-        // checksum itself.
-        let checksum_mode = self.kline_tx_checksum_channels.contains(&channel.0);
         let mut accepted = 0;
         for m in msgs {
             let mut wm = m.clone();
             wm.protocol_id = wire_proto;
-            if checksum_mode {
-                let n = wm.data.len();
-                let has_cs = n > 1 && wm.data[n - 1] == kline_checksum(&wm.data[..n - 1]);
-                if n > 0 && !has_cs {
-                    let c = kline_checksum(&wm.data);
-                    wm.data.push(c);
-                    // As in the vendor captures: index = data size incl. checksum.
-                    wm.extra_data_index = wm.data.len() as u32;
-                }
-            }
+            self.prepare_kline_tx_msg(channel.0, &mut wm);
             let mut payload = Vec::with_capacity(72);
             // WriteMsgs header: AP200 uses [num_msgs | 0x8000_0000, timeout_ms,
             // wire_msg...]; the TopScan app sends plain [1, timeout_ms, ...].
@@ -1973,8 +2433,8 @@ impl VciBackend for Ap200Backend {
         timeout: Duration,
     ) -> BackendResult<Vec<Msg>> {
         self.ensure_channel_pinned(channel)?;
-        if let Some(pump) = self.rx_pumps.get(&channel.0) {
-            return receive_from_pump(&pump.shared, want, timeout);
+        if let Some(shared) = self.rx_shared(channel.0) {
+            return receive_from_pump(&shared, want, timeout);
         }
         // Fallback (reader disabled): poll the adapter for the caller.
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
@@ -2044,11 +2504,11 @@ impl VciBackend for Ap200Backend {
                 Duration::from_secs(1),
             )
         };
-        if let Some(pump) = self.rx_pumps.get(&channel.0) {
+        if let Some(shared) = self.rx_shared(channel.0) {
             // Clear between polls: adapter buffer first, then our queue.
-            let _gate = pump.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = shared.gate.lock().unwrap_or_else(|e| e.into_inner());
             clear(link)?;
-            pump.shared.state.lock().unwrap_or_else(|e| e.into_inner()).queue.clear();
+            shared.state.lock().unwrap_or_else(|e| e.into_inner()).queue.clear();
         } else {
             // No reader, so nothing else is waiting on the link: drop stray
             // late replies along with the adapter's buffer.
@@ -2066,104 +2526,148 @@ impl VciBackend for Ap200Backend {
             ));
             return Ok(());
         }
-        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
-        let wire_value = if param == j2534_spec::config::J1962_PINS {
-            let low16 = (value & 0xFFFF) as u16;
-            if self.profile.remux_reopens_channel {
-                // TopScan:
-                // - bits 16..23 carry an optional 3rd K-line pin (`0xFFFF_0000`
-                //   must NOT be injected);
-                // - once pins are bound (`Some(cur)`), switching to different pins
-                //   requires reopening the firmware channel slot as `_PS`.
-                let existing = self.channel_kline_cfg.get(&channel.0).copied();
-                if let Some((flags, baud_rate, Some(cur_pins))) = existing {
-                    if cur_pins == low16 && (value & 0x00FF_0000) == 0 {
-                        self.spawn_rx_pump_if_needed(channel.0);
-                        return Ok(());
-                    }
-                    if let Some(&(_, caller_proto, _)) = self.channels.get(&channel.0) {
-                        let ps_proto = wire_protocol_id_ps(caller_proto);
-                        let gate_guard = self
-                            .rx_pumps
-                            .get(&channel.0)
-                            .map(|p| p.shared.gate.lock().unwrap_or_else(|e| e.into_inner()));
-                        let _ = link.request(
-                            &self.spec,
-                            channel.0,
-                            kind::J2534,
-                            cmd::DISCONNECT,
-                            &[],
-                            Duration::from_secs(2),
-                        )?;
-                        let mut conn = Vec::with_capacity(12);
-                        conn.extend_from_slice(&ps_proto.to_le_bytes());
-                        conn.extend_from_slice(&flags.to_le_bytes());
-                        conn.extend_from_slice(&baud_rate.to_le_bytes());
-                        let crep = link.request(
-                            &self.spec,
-                            channel.0,
-                            kind::J2534,
-                            cmd::CONNECT,
-                            &conn,
-                            Duration::from_secs(2),
-                        )?;
-                        drop(gate_guard);
-                        if crep.kind_or_status != 0 {
-                            return Err(BackendError::Failed(format!(
-                                "PassThruConnect(_PS 0x{ps_proto:x}) returned status 0x{:x}",
-                                crep.kind_or_status
-                            )));
-                        }
-                        self.channels
-                            .insert(channel.0, (channel, caller_proto, ps_proto));
-                        if let Some(cfg) = self.channel_kline_cfg.get_mut(&channel.0) {
-                            cfg.2 = None;
-                        }
-                    }
+        if param != j2534_spec::config::J1962_PINS {
+            self.record_explicit_config(channel.0, param, value);
+            if param == j2534_spec::config::DATA_RATE && value != 0 {
+                if let Some(cfg) = self.channel_kline_cfg.get_mut(&channel.0) {
+                    cfg.1 = value;
                 }
-                if (value & 0xFFFF_0000) == 0xFFFF_0000 {
-                    value & 0xFFFF
-                } else {
-                    value & 0x00FF_FFFF
-                }
-            } else if (value & 0xFFFF_0000) == 0 && low16 != 0 {
-                // AP200/AP2500: once `post_connect` has bound default pins,
-                // in-place re-mux requires `0xFFFF_0000` in the upper word.
-                0xFFFF_0000 | value
-            } else {
-                value
             }
+            // If a `_PS` channel has not yet been bound to physical pins
+            // (TopScan `remux_reopens_channel`), defer hardware `SET_CONFIG`
+            // until `J1962_PINS` binds `[channel + 0x178]` (ISSUES I-034).
+            if matches!(self.channel_kline_cfg.get(&channel.0), Some(&(_, _, None))) {
+                return Ok(());
+            }
+            let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
+            return self.send_set_config_raw(&link, channel.0, param, value);
+        }
+
+        // `J1962_PINS (0x8001)` normalization (ISSUES I-034):
+        // Standard J2534-2 uses 16-bit `0x0000_P1P2`; legacy Autel callers may
+        // supply `0xFFFF_P1P2`; TopScan K-line accepts bits `16..23` as a 3rd pin.
+        // Reject arbitrary invalid upper bits rather than forwarding raw garbage.
+        let upper = value & 0xFFFF_0000;
+        let low16 = (value & 0xFFFF) as u16;
+        if !self.profile.remux_reopens_channel && upper != 0 && upper != 0xFFFF_0000 {
+            if (value & 0xFF00_0000) == 0 {
+                return Err(BackendError::NotSupported(
+                    "J1962_PINS 3rd K-line pin (bits 16..23)",
+                ));
+            }
+            return Err(BackendError::InvalidParam(format!(
+                "invalid J1962_PINS upper word 0x{value:08x}"
+            )));
+        }
+        if self.profile.remux_reopens_channel
+            && upper != 0
+            && upper != 0xFFFF_0000
+            && (value & 0xFF00_0000) != 0
+        {
+            return Err(BackendError::InvalidParam(format!(
+                "invalid J1962_PINS upper byte 0x{value:08x}"
+            )));
+        }
+
+        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
+        let was_unpinned = matches!(self.channel_kline_cfg.get(&channel.0), Some(&(_, _, None)));
+        let mut reopened = false;
+        let pump_shared = self.rx_shared(channel.0);
+        let mut gate_guard = None;
+
+        let target_pins24: u32 = if upper == 0xFFFF_0000 {
+            low16 as u32
+        } else {
+            value & 0x00FF_FFFF
+        };
+        let wire_value = if self.profile.remux_reopens_channel {
+            // TopScan (`0x08036992`/`0x08051A5A`/`0x08047220`, FINDINGS F-065):
+            // - bits 16..23 carry an optional 3rd K-line pin (`0xFFFF_0000`
+            //   must NOT be injected);
+            // - once pins are bound (`Some(cur)`), switching to different pins
+            //   (including clearing pin3, audit M-4a) reopens the channel as `_PS`.
+            let existing = self.channel_kline_cfg.get(&channel.0).copied();
+            if let Some((flags, baud_rate, Some(cur_pins))) = existing {
+                if cur_pins == target_pins24 {
+                    self.spawn_rx_pump_if_needed(channel.0);
+                    return Ok(());
+                }
+                if let Some(&(_, caller_proto, _)) = self.channels.get(&channel.0) {
+                    let ps_proto = wire_protocol_id_ps(caller_proto);
+                    gate_guard = pump_shared
+                        .as_ref()
+                        .map(|s| s.gate.lock().unwrap_or_else(|e| e.into_inner()));
+                    let _ = link.request(
+                        &self.spec,
+                        channel.0,
+                        kind::J2534,
+                        cmd::DISCONNECT,
+                        &[],
+                        Duration::from_secs(2),
+                    )?;
+                    let mut conn = Vec::with_capacity(12);
+                    conn.extend_from_slice(&ps_proto.to_le_bytes());
+                    conn.extend_from_slice(&flags.to_le_bytes());
+                    conn.extend_from_slice(&baud_rate.to_le_bytes());
+                    let crep = link.request(
+                        &self.spec,
+                        channel.0,
+                        kind::J2534,
+                        cmd::CONNECT,
+                        &conn,
+                        Duration::from_secs(2),
+                    )?;
+                    if crep.kind_or_status != 0 {
+                        return Err(BackendError::Failed(format!(
+                            "PassThruConnect(_PS 0x{ps_proto:x}) returned status 0x{:x}",
+                            crep.kind_or_status
+                        )));
+                    }
+                    self.channels
+                        .insert(channel.0, (channel, caller_proto, ps_proto));
+                    if let Some(cfg) = self.channel_kline_cfg.get_mut(&channel.0) {
+                        cfg.2 = None;
+                    }
+                    reopened = true;
+                }
+            }
+            if upper == 0xFFFF_0000 {
+                value & 0xFFFF
+            } else {
+                value & 0x00FF_FFFF
+            }
+        } else if upper == 0 && low16 != 0 {
+            // AP200/AP2500 (`0x08024FF4`, FINDINGS F-060): once `post_connect`
+            // has bound default pins, in-place re-mux requires `0xFFFF_0000`.
+            0xFFFF_0000 | value
         } else {
             value
         };
-        // IOCTL_SET_CONFIG payload: [num_params: u32 = 1, param: u32, value: u32]
-        let mut p = [0u8; 12];
-        p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        p[4..8].copy_from_slice(&param.to_le_bytes());
-        p[8..12].copy_from_slice(&wire_value.to_le_bytes());
-        let reply = link.request(
-            &self.spec,
-            channel.0,
-            kind::IOCTL,
-            cmd::IOCTL_SET_CONFIG,
-            &p,
-            Duration::from_secs(1),
-        )?;
-        if reply.kind_or_status != 0 {
-            return Err(BackendError::Failed(format!(
-                "SET_CONFIG(0x{param:x}=0x{value:x}) status 0x{:x}",
-                reply.kind_or_status
-            )));
-        }
-        if param == j2534_spec::config::J1962_PINS && (value & 0xFFFF) != 0 {
+
+        self.send_set_config_raw(&link, channel.0, param, wire_value)?;
+
+        if low16 != 0 {
             if let Some(cfg) = self.channel_kline_cfg.get_mut(&channel.0) {
-                cfg.2 = Some((value & 0xFFFF) as u16);
+                cfg.2 = Some(target_pins24);
             }
+            // Replay any caller-explicit `SET_CONFIG`s that were queued before
+            // initial `_PS` pinning or lost during a TopScan remux reopen, plus
+            // active filters and periodics on reopen (ISSUES I-034).
+            if was_unpinned || reopened {
+                if let Some(explicit) = self.channel_explicit_configs.get(&channel.0).cloned() {
+                    for (ep, ev) in explicit {
+                        let _ = self.send_set_config_raw(&link, channel.0, ep, ev);
+                    }
+                }
+            }
+            if reopened {
+                if let Some(&(_, _, wire_proto)) = self.channels.get(&channel.0) {
+                    self.replay_filters(&link, channel.0, wire_proto);
+                    self.replay_periodics(&link, channel.0, wire_proto);
+                }
+            }
+            drop(gate_guard);
             self.spawn_rx_pump_if_needed(channel.0);
-        } else if param == j2534_spec::config::DATA_RATE && value != 0 {
-            if let Some(cfg) = self.channel_kline_cfg.get_mut(&channel.0) {
-                cfg.1 = value;
-            }
         }
         Ok(())
     }
@@ -2249,27 +2753,52 @@ impl VciBackend for Ap200Backend {
         timeout: Duration,
     ) -> BackendResult<[u8; 2]> {
         self.ensure_channel_pinned(channel)?;
+        // Hold RxPump::gate across the entire 5-baud init sequence so
+        // background READ_MSGS polls never interleave with SET_CONFIG / 0x8002
+        // reopen / 0x10000 (ISSUES I-041).
+        let pump_shared = self.rx_shared(channel.0);
+        let _gate = pump_shared
+            .as_ref()
+            .map(|s| s.gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
+        let explicit_list = self
+            .channel_explicit_configs
+            .get(&channel.0)
+            .cloned()
+            .unwrap_or_default();
+        let explicit_val = |param: u32| -> Option<u32> {
+            explicit_list
+                .iter()
+                .find(|(p, _)| *p == param)
+                .map(|(_, v)| *v)
+        };
+        let val_or = |param: u32, default: u32| explicit_val(param).unwrap_or(default);
+
         if self.profile.five_baud == FiveBaudStyle::TopScan {
             // TopScan EOBD capture (channel d3d23b36): standard W0..W4 +
-            // param 0x29, then the bare 0x10000 ioctl [1, addr]. No Autel
-            // descriptor, no FIVE_BAUD_MOD, no P-parameter restore.
-            let _ = self.set_config(channel, 0x19, 1000); // W0
-            let _ = self.set_config(channel, 0x0E, 1000); // W1
-            let _ = self.set_config(channel, 0x0F, 550);  // W2
-            let _ = self.set_config(channel, 0x10, 550);  // W3
-            let _ = self.set_config(channel, 0x11, 40);   // W4
-            let _ = self.set_config(channel, 0x29, 1000);
+            // param 0x29, then the bare 0x10000 ioctl [1, addr]. Honor
+            // caller-explicit W0..W5 values when set (ISSUES I-032).
+            let _ = self.send_set_config_raw(&link, channel.0, 0x19, val_or(0x19, 1000)); // W0
+            let _ = self.send_set_config_raw(&link, channel.0, 0x0E, val_or(0x0E, 1000)); // W1
+            let _ = self.send_set_config_raw(&link, channel.0, 0x0F, val_or(0x0F, 550));  // W2
+            let _ = self.send_set_config_raw(&link, channel.0, 0x10, val_or(0x10, 550));  // W3
+            let _ = self.send_set_config_raw(&link, channel.0, 0x11, val_or(0x11, 40));   // W4
+            if let Some(w5) = explicit_val(0x12) {
+                let _ = self.send_set_config_raw(&link, channel.0, 0x12, w5);
+            }
+            let _ = self.send_set_config_raw(&link, channel.0, 0x29, 1000);
             let reply = self.five_baud_request(channel, address_byte, timeout)?;
             return parse_five_baud_reply(&reply);
         }
-        // Apply Autel ISO9141 5-baud timing/mode parameters observed in W211 EOBD [0431..0449]:
-        let _ = self.set_config(channel, 0x07, 0x1E); // P1_MAX
-        let _ = self.set_config(channel, 0x0A, 0x07); // P3_MIN during init
-        let _ = self.set_config(channel, 0x0C, 0x0A); // P4_MIN
-        let _ = self.set_config(channel, 0x20006, 1);
-        let _ = self.set_config(channel, 0x20001, 1);
-        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
-        // Send the 92-byte Autel K-line 5-baud descriptor (w3=1, op=0x8002):
+        // Apply Autel ISO9141 5-baud timing/mode parameters observed in W211 EOBD [0431..0449],
+        // preferring caller-explicit P1/P4 values where programmed (ISSUES I-032).
+        let _ = self.send_set_config_raw(&link, channel.0, 0x07, val_or(0x07, 0x1E)); // P1_MAX
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0A, 0x07);               // P3_MIN during init
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0C, val_or(0x0C, 0x0A)); // P4_MIN
+        let _ = self.send_set_config_raw(&link, channel.0, 0x20006, 1);
+        let _ = self.send_set_config_raw(&link, channel.0, 0x20001, 1);
+        // Send the 92-byte Autel K-line 5-baud descriptor (w3=1, op=0x8002)
+        // observed in W211 [0587] and verified against AP2500 `0x080234AC`:
         // - desc[12..16]: protocol mode (1 = ISO9141_PS, 2 = ISO14230_PS)
         // - desc[16..20]: baud rate u32 LE (e.g. 10,400 or 9,600 for MBISO ARS2)
         // - desc[24]:     pin2 (L-line, 0 when K_LINE_ONLY / single-wire pin mux)
@@ -2285,13 +2814,13 @@ impl VciBackend for Ap200Backend {
             .get(&channel.0)
             .copied()
             .unwrap_or((0, 10_400, Some(0x070F)));
-        let pins: u16 = bound_pins.unwrap_or(
+        let pins: u16 = (bound_pins.unwrap_or(
             if (flags & j2534_spec::connect_flags::ISO9141_K_LINE_ONLY) != 0 {
                 0x0700
             } else {
                 0x070F
             },
-        );
+        ) & 0xFFFF) as u16;
         let desc_mode: u32 = if matches!(
             wire_proto,
             j2534_spec::protocol::ISO14230 | j2534_spec::protocol::ISO14230_PS
@@ -2327,28 +2856,57 @@ impl VciBackend for Ap200Backend {
             &desc,
             Duration::from_secs(1),
         );
-        // Autel's 0x8002 descriptor handler internally disconnects
+        // Autel's 0x8002 descriptor handler (0x080234AC) internally disconnects
         // and re-opens the firmware channel with connect_flags |= 0x0200
         // (ISO9141_NO_CHECKSUM), so subsequent transmits on a caller-checksum
-        // channel must have the checksum appended by the host.
+        // channel must have the checksum appended by the host (F-043, F-062).
         if self.kline_checksum_channels.contains(&channel.0) {
             self.kline_tx_checksum_channels.insert(channel.0);
         }
-        let _ = self.set_config(channel, 0x19, 1000); // W0
-        let _ = self.set_config(channel, 0x0E, 1000); // W1
-        let _ = self.set_config(channel, 0x0F, 550);  // W2
-        let _ = self.set_config(channel, 0x10, 550);  // W3
-        let _ = self.set_config(channel, 0x11, 40);   // W4
-        let _ = self.set_config(channel, 0x21, 1);    // FIVE_BAUD_MOD
+        let _ = self.send_set_config_raw(&link, channel.0, 0x19, val_or(0x19, 1000)); // W0
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0E, val_or(0x0E, 1000)); // W1
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0F, val_or(0x0F, 550));  // W2
+        let _ = self.send_set_config_raw(&link, channel.0, 0x10, val_or(0x10, 550));  // W3
+        let _ = self.send_set_config_raw(&link, channel.0, 0x11, val_or(0x11, 40));   // W4
+        if let Some(w5) = explicit_val(0x12) {
+            let _ = self.send_set_config_raw(&link, channel.0, 0x12, w5);
+        }
+        let _ = self.send_set_config_raw(&link, channel.0, 0x21, val_or(0x21, 1));    // FIVE_BAUD_MOD
 
         // Verified from W211 EOBD frame [0451->0452]:
         // TX: kind=IOCTL(1), op=0x0001_0000, payload=[1u32, address_byte as u32]
         // RX: status=0, op=0, payload=[len: u32 (6), kw1: u8 (0x08), kw2: u8 (0x08), ...]
+        // Normal ECU no-sync replies return `Ok(reply)` with non-zero status, so
+        // the post-0x8002 restore/replay below still runs; `?` skips extra RPCs
+        // only on transport drop or a 10 s silent MCU hang (audit M-5).
         let reply = self.five_baud_request(channel, address_byte, timeout)?;
-        // Restore normal P3_MIN after 5-baud init (W211 EOBD [0457..0461]).
-        let _ = self.set_config(channel, 0x07, 0x1E);
-        let _ = self.set_config(channel, 0x0A, 0xF0);
-        let _ = self.set_config(channel, 0x0C, 0x0A);
+        // Restore post-init P1/P3/P4 (caller-explicit values win over Autel
+        // defaults, ISSUES I-032) and replay any other caller configs + filters
+        // wiped by 0x8002's internal channel reopen.
+        let _ = self.send_set_config_raw(&link, channel.0, 0x07, val_or(0x07, 0x1E));
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0A, val_or(0x0A, 0xF0));
+        let _ = self.send_set_config_raw(&link, channel.0, 0x0C, val_or(0x0C, 0x0A));
+        if let Some(explicit) = self.channel_explicit_configs.get(&channel.0).cloned() {
+            for (ep, ev) in explicit {
+                if !matches!(
+                    ep,
+                    0x01 // DATA_RATE (encoded in 0x8002)
+                        | 0x07 // P1_MAX (restored above)
+                        | 0x0A // P3_MIN (restored above)
+                        | 0x0C // P4_MIN (restored above)
+                        | 0x0E // W1
+                        | 0x0F // W2
+                        | 0x10 // W3
+                        | 0x11 // W4
+                        | 0x12 // W5
+                        | 0x19 // W0
+                        | 0x21 // FIVE_BAUD_MOD
+                ) {
+                    let _ = self.send_set_config_raw(&link, channel.0, ep, ev);
+                }
+            }
+        }
+        self.replay_filters(&link, channel.0, wire_proto);
 
         parse_five_baud_reply(&reply)
     }
@@ -2402,6 +2960,7 @@ impl VciBackend for Ap200Backend {
         mask: &[u8],
         pattern: &[u8],
         flow_control: &[u8],
+        tx_flags: u32,
     ) -> BackendResult<Option<u32>> {
         self.ensure_channel_pinned(channel)?;
         let wire_proto = self
@@ -2409,67 +2968,51 @@ impl VciBackend for Ap200Backend {
             .get(&channel.0)
             .map(|(_, _, wp)| *wp)
             .ok_or_else(|| BackendError::InvalidParam("unknown channel".into()))?;
-        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
-        let is_iso_tp = matches!(
-            wire_proto,
-            j2534_spec::protocol::ISO15765
-                | j2534_spec::protocol::ISO15765_PS
-                | j2534_spec::protocol::SW_ISO15765_PS
-                | j2534_spec::protocol::FT_ISO15765_PS
-                | j2534_spec::protocol::FD_ISO15765_PS
-        );
-        // FRAME_PAD on ISO15765 flow-control filters: the original AP200
-        // behaviour, and what the TopScan app sends too.
-        let tx_flags = if is_iso_tp && filter_type == j2534_spec::filter::FLOW_CONTROL_FILTER
-        {
-            j2534_spec::tx_flags::ISO15765_FRAME_PAD
-        } else {
-            0
-        };
-        let mk_msg = |bytes: &[u8]| {
-            let mut m = Msg::new(wire_proto, bytes.to_vec());
-            m.tx_flags = tx_flags;
-            // Align-4 records for every adapter. The TopScan app pads the
-            // data area to 12 bytes, but align-4 works on both.
-            encode_wire_msg(&m)
-        };
-        let mut p = Vec::with_capacity(140);
-        p.extend_from_slice(&filter_type.to_le_bytes());
-        p.extend_from_slice(&mk_msg(mask));
-        p.extend_from_slice(&mk_msg(pattern));
-        if filter_type == j2534_spec::filter::FLOW_CONTROL_FILTER && !flow_control.is_empty() {
-            p.extend_from_slice(&mk_msg(flow_control));
-        }
-        let reply = link.request(
-            &self.spec,
+        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
+        let fid = self.send_filter_raw(
+            &link,
             channel.0,
-            kind::J2534,
-            cmd::START_MSG_FILTER,
-            &p,
-            Duration::from_secs(1),
+            wire_proto,
+            filter_type,
+            mask,
+            pattern,
+            flow_control,
+            tx_flags,
         )?;
-        if reply.kind_or_status != 0 {
-            return Err(BackendError::Failed(format!(
-                "PassThruStartMsgFilter status 0x{:x}",
-                reply.kind_or_status
-            )));
+        if let Some(hw_id) = fid {
+            self.channel_filters
+                .entry(channel.0)
+                .or_default()
+                .push(TrackedFilter {
+                    caller_hw_id: hw_id,
+                    current_fw_id: hw_id,
+                    filter_type,
+                    mask: mask.to_vec(),
+                    pattern: pattern.to_vec(),
+                    flow_control: flow_control.to_vec(),
+                    tx_flags,
+                });
         }
-        let fid = if reply.payload.len() >= 4 {
-            Some(u32::from_le_bytes(reply.payload[0..4].try_into().unwrap()))
-        } else {
-            None
-        };
         Ok(fid)
     }
 
     fn stop_msg_filter(&mut self, channel: BackendChannel, hw_filter_id: u32) -> BackendResult<()> {
+        let fw_id = self
+            .channel_filters
+            .get_mut(&channel.0)
+            .and_then(|list| {
+                list.iter()
+                    .position(|f| f.caller_hw_id == hw_filter_id)
+                    .map(|idx| list.remove(idx).current_fw_id)
+            })
+            .unwrap_or(hw_filter_id);
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
         let _ = link.request(
             &self.spec,
             channel.0,
             kind::J2534,
             cmd::STOP_MSG_FILTER,
-            &hw_filter_id.to_le_bytes(),
+            &fw_id.to_le_bytes(),
             Duration::from_secs(1),
         )?;
         Ok(())
@@ -2487,31 +3030,19 @@ impl VciBackend for Ap200Backend {
             .get(&channel.0)
             .map(|(_, _, wp)| *wp)
             .ok_or_else(|| BackendError::InvalidParam("unknown channel".into()))?;
-        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
-        let mut wm = msg.clone();
-        wm.protocol_id = wire_proto;
-        let mut p = Vec::with_capacity(64);
-        p.extend_from_slice(&interval_ms.to_le_bytes());
-        p.extend_from_slice(&encode_wire_msg(&wm));
-        let reply = link.request(
-            &self.spec,
-            channel.0,
-            kind::J2534,
-            cmd::START_PERIODIC_MSG,
-            &p,
-            Duration::from_secs(1),
-        )?;
-        if reply.kind_or_status != 0 {
-            return Err(BackendError::Failed(format!(
-                "PassThruStartPeriodicMsg status 0x{:x}",
-                reply.kind_or_status
-            )));
+        let link = self.link.as_ref().ok_or(BackendError::NotConnected)?.clone();
+        let pid = self.send_periodic_raw(&link, channel.0, wire_proto, msg, interval_ms)?;
+        if let Some(hw_id) = pid {
+            self.channel_periodics
+                .entry(channel.0)
+                .or_default()
+                .push(TrackedPeriodic {
+                    caller_hw_id: hw_id,
+                    current_fw_id: hw_id,
+                    msg: msg.clone(),
+                    interval_ms,
+                });
         }
-        let pid = if reply.payload.len() >= 4 {
-            Some(u32::from_le_bytes(reply.payload[0..4].try_into().unwrap()))
-        } else {
-            Some(1)
-        };
         Ok(pid)
     }
 
@@ -2520,19 +3051,29 @@ impl VciBackend for Ap200Backend {
         channel: BackendChannel,
         hw_periodic_id: u32,
     ) -> BackendResult<()> {
+        let fw_id = self
+            .channel_periodics
+            .get_mut(&channel.0)
+            .and_then(|list| {
+                list.iter()
+                    .position(|p| p.caller_hw_id == hw_periodic_id)
+                    .map(|idx| list.remove(idx).current_fw_id)
+            })
+            .unwrap_or(hw_periodic_id);
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
         let _ = link.request(
             &self.spec,
             channel.0,
             kind::J2534,
             cmd::STOP_PERIODIC_MSG,
-            &hw_periodic_id.to_le_bytes(),
+            &fw_id.to_le_bytes(),
             Duration::from_secs(1),
         )?;
         Ok(())
     }
 
     fn clear_periodic_msgs(&mut self, channel: BackendChannel) -> BackendResult<()> {
+        self.channel_periodics.remove(&channel.0);
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
         let _ = link.request(
             &self.spec,
@@ -2546,6 +3087,7 @@ impl VciBackend for Ap200Backend {
     }
 
     fn clear_msg_filters(&mut self, channel: BackendChannel) -> BackendResult<()> {
+        self.channel_filters.remove(&channel.0);
         let link = self.link.as_ref().ok_or(BackendError::NotConnected)?;
         let _ = link.request(
             &self.spec,
@@ -2581,6 +3123,7 @@ mod tests {
         tx_frames: Arc<Mutex<Vec<Frame>>>,
         overlaps: Arc<std::sync::atomic::AtomicUsize>,
         reads: Arc<std::sync::atomic::AtomicUsize>,
+        read_channels: Arc<Mutex<Vec<u32>>>,
         current_pins: Arc<std::sync::atomic::AtomicU32>,
         wire_proto: Arc<std::sync::atomic::AtomicU32>,
         connect_flags: Arc<std::sync::atomic::AtomicU32>,
@@ -2598,15 +3141,17 @@ mod tests {
             let tx_frames: Arc<Mutex<Vec<Frame>>> = Arc::new(Mutex::new(Vec::new()));
             let overlaps = Arc::new(AtomicUsize::new(0));
             let reads = Arc::new(AtomicUsize::new(0));
+            let read_channels: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
             let current_pins = Arc::new(AtomicU32::new(0));
             let wire_proto = Arc::new(AtomicU32::new(0));
             let connect_flags = Arc::new(AtomicU32::new(0));
             let stop = Arc::new(AtomicBool::new(false));
-            let (q, txf, ov, rd, cur_pins, wp, cflags, st) = (
+            let (q, txf, ov, rd, rch, cur_pins, wp, cflags, st) = (
                 ecu_rx.clone(),
                 tx_frames.clone(),
                 overlaps.clone(),
                 reads.clone(),
+                read_channels.clone(),
                 current_pins.clone(),
                 wire_proto.clone(),
                 connect_flags.clone(),
@@ -2642,6 +3187,7 @@ mod tests {
                             }
                             (kind::J2534, cmd::READ_MSGS) => {
                                 rd.fetch_add(1, Ordering::SeqCst);
+                                rch.lock().unwrap().push(f.channel_id);
                                 let wait = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
                                 let until = Instant::now() + Duration::from_millis(wait as u64);
                                 let mut got = None;
@@ -2668,9 +3214,9 @@ mod tests {
                                 }
                             }
                             (kind::J2534, cmd::WRITE_MSGS) => {
-                                // Match AP2500/AP200 ISO14230_PS (0x8003) TX validation:
-                                // validate DataSize against FMT and internal
-                                // connect_flags & ISO9141_NO_CHECKSUM.
+                                // Match AP2500/AP200 vt14230[+0xd8] (0x0803007F):
+                                // on ISO14230_PS (0x8003), validate DataSize against
+                                // FMT and internal connect_flags & ISO9141_NO_CHECKSUM.
                                 let invalid_14230 = if wp.load(Ordering::SeqCst)
                                     == j2534_spec::protocol::ISO14230_PS
                                     && f.payload.len() > 8
@@ -2697,7 +3243,7 @@ mod tests {
                                 }
                             }
                             (kind::IOCTL, 0x0000_8002) => {
-                                // Match Autel 5-baud descriptor handler:
+                                // Match AP2500/AP200 0x080234AC: Autel 5-baud descriptor
                                 // internally re-opens the channel with connect_flags |= 0x0200.
                                 cflags.fetch_or(
                                     j2534_spec::connect_flags::ISO9141_NO_CHECKSUM,
@@ -2728,7 +3274,7 @@ mod tests {
                                 let param = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
                                 let val = u32::from_le_bytes(f.payload[8..12].try_into().unwrap());
                                 if param == j2534_spec::config::J1962_PINS {
-                                    // Match Autel pin-mux handler: first set (current==0)
+                                    // Match AP2500 0x08024FF4..0x08025094: first set (current==0)
                                     // accepts 16-bit pins; re-mux requires 0xFFFF_0000 prefix.
                                     let prev = cur_pins.load(Ordering::SeqCst);
                                     if prev != 0 && (val & 0xFFFF_0000) != 0xFFFF_0000 {
@@ -2756,6 +3302,7 @@ mod tests {
                 tx_frames,
                 overlaps,
                 reads,
+                read_channels,
                 current_pins,
                 wire_proto,
                 connect_flags,
@@ -2763,8 +3310,8 @@ mod tests {
             }
         }
 
-        fn backend(&self, use_rx_pump: bool) -> Ap200Backend {
-            let mut b = Ap200Backend::default();
+        fn backend(&self, use_rx_pump: bool) -> J2534RpcBackend {
+            let mut b = J2534RpcBackend::default();
             b.use_rx_pump = use_rx_pump;
             b.link = Some(Arc::new(LiveLink::open_tcp(&self.addr, WireSpec::default()).unwrap()));
             b
@@ -2781,7 +3328,7 @@ mod tests {
         }
     }
 
-    fn kline_channel(b: &mut Ap200Backend) -> BackendChannel {
+    fn kline_channel(b: &mut J2534RpcBackend) -> BackendChannel {
         b.start_channel(j2534_spec::protocol::ISO9141, 0x1000, 10_400).unwrap()
     }
 
@@ -2868,11 +3415,54 @@ mod tests {
     }
 
     #[test]
+    fn rx_scheduler_polls_multiple_physical_channels_on_one_thread_without_overlap() {
+        let fake = FakeVci::start(Vec::new());
+        let mut b = fake.backend(true);
+        let ch1 = b
+            .start_channel(j2534_spec::protocol::ISO15765, 0, 500_000)
+            .unwrap();
+        let ch2 = b
+            .start_channel(j2534_spec::protocol::ISO9141, 0, 10_400)
+            .unwrap();
+        assert!(b.rx_scheduler.is_some());
+
+        // Let the single cooperative scheduler poll both physical channels round-robin.
+        thread::sleep(Duration::from_millis(40));
+        {
+            let polled = fake.read_channels.lock().unwrap();
+            assert!(polled.contains(&ch1.0), "scheduler did not poll ch1");
+            assert!(polled.contains(&ch2.0), "scheduler did not poll ch2");
+        }
+        assert_eq!(fake.overlaps.load(Ordering::SeqCst), 0);
+
+        // Removing ch1 stops polling ch1 while ch2 keeps receiving cleanly.
+        b.stop_channel(ch1).unwrap();
+        let reads_before = fake.read_channels.lock().unwrap().len();
+        fake.ecu_sends("82F312C303");
+        let rx2 = b.receive(ch2, 1, Duration::from_millis(500)).unwrap();
+        assert_eq!(rx2[0].data, unhex("82F312C3034D"));
+        {
+            let polled = fake.read_channels.lock().unwrap();
+            assert!(
+                !polled[reads_before..].contains(&ch1.0),
+                "removed ch1 was still polled"
+            );
+        }
+        assert_eq!(fake.overlaps.load(Ordering::SeqCst), 0);
+        b.stop_channel(ch2).unwrap();
+    }
+
+    #[test]
     fn fallback_without_reader_still_receives() {
         let fake = FakeVci::start(Vec::new());
         let mut b = fake.backend(false);
         let ch = kline_channel(&mut b);
-        assert!(b.rx_pumps.is_empty());
+        assert!(
+            b.rx_scheduler
+                .as_ref()
+                .map(|s| !s.has_channels())
+                .unwrap_or(true)
+        );
         fake.ecu_sends("82F312C303");
         let rx = b.receive(ch, 1, Duration::from_millis(500)).unwrap();
         assert_eq!(rx[0].data, unhex("82F312C3034D"));
@@ -3048,7 +3638,7 @@ mod tests {
             )
             .unwrap();
         // Raw 6-byte message (caller-supplied checksum 0x28) goes out untouched;
-        // 5-byte message without checksum is rejected by firmware with 0x0A (ERR_INVALID_MSG).
+        // 5-byte message without checksum is rejected by vt14230[+0xd8] with 0x0A (ERR_INVALID_MSG).
         let short_tx = Msg::new(j2534_spec::protocol::ISO14230, unhex("8212F31092"));
         let err = b
             .transmit(ch, &[short_tx], Duration::from_millis(200))
@@ -3431,8 +4021,8 @@ mod tests {
             }
         }
 
-        fn backend(&self) -> Ap200Backend {
-            Ap200Backend::with_profile(TOPSCAN_PROFILE.clone())
+        fn backend(&self) -> J2534RpcBackend {
+            J2534RpcBackend::with_profile(TOPSCAN_PROFILE.clone())
                 .with_tcp_transport(self.addr.clone())
         }
 
@@ -3464,7 +4054,7 @@ mod tests {
     }
 
     /// TopScan profile: unframed frames are always restored, even when the
-    /// last data byte happens to equal the checksum of the rest.
+    /// last data byte happens to equal the checksum of the rest (I-018).
     #[test]
     fn topscan_unframed_restore_has_no_coincidence_gap() {
         // 48 6B 12 41 0C 0A + data byte equal to the checksum of the prefix.
@@ -3484,20 +4074,40 @@ mod tests {
     /// Bluetooth names map to profiles only through their `bt_hints`.
     #[test]
     fn bt_names_map_to_profiles() {
-        assert_eq!(profile_for_bt_name("AP-DEMO00000001").map(|p| p.name), Some("ap200"));
+        assert_eq!(profile_for_bt_name("AP-000000000001").map(|p| p.name), Some("ap200"));
         // The AP2500's `AP-25…` also matches the AP200's `^ap-`: the more
         // specific profile is listed first.
-        assert_eq!(profile_for_bt_name("AP-25DEMO000001").map(|p| p.name), Some("ap2500"));
-        assert_eq!(profile_for_bt_name("JV11DEMO00000001").map(|p| p.name), Some("topscan"));
+        assert_eq!(profile_for_bt_name("AP-250000000002").map(|p| p.name), Some("ap2500"));
+        assert_eq!(profile_for_bt_name("JV11000000000001").map(|p| p.name), Some("topscan"));
         assert!(profile_for_bt_name("MX Master 3S").is_none());
         assert!(profile_for_bt_name("LAP-TOP").is_none()); // `^ap-` is a prefix, not a substring
         assert_eq!(profile_by_name("TopScan").map(|p| p.label), Some("TopScan"));
         assert!(AP200_PROFILE.pin_mux && TOPSCAN_PROFILE.pin_mux);
         assert!(!AP200_PROFILE.remux_reopens_channel && TOPSCAN_PROFILE.remux_reopens_channel);
         assert!(TOPSCAN_PROFILE.firmware_status && !AP200_PROFILE.firmware_status);
+
+        // When both an AP2500 and an AP200 are paired (AP2500 listed first),
+        // AP200 discovery must skip AP-25* and pick only the AP200.
+        let paired = vec![
+            ("02-00-00-00-00-03".into(), "AP-250000000002".into()),
+            ("02-00-00-00-00-02".into(), "JV11000000000001".into()),
+            ("02-00-00-00-00-01".into(), "AP-000000000001".into()),
+        ];
+        assert_eq!(
+            filter_bt_macs_for_profile(&AP200_PROFILE, &paired),
+            vec!["02-00-00-00-00-01".to_string()]
+        );
+        assert_eq!(
+            filter_bt_macs_for_profile(&AP2500_PROFILE, &paired),
+            vec!["02-00-00-00-00-03".to_string()]
+        );
+        assert_eq!(
+            filter_bt_macs_for_profile(&TOPSCAN_PROFILE, &paired),
+            vec!["02-00-00-00-00-02".to_string()]
+        );
     }
 
-    /// The AP2500 is the AP200 on the wire: only its
+    /// The AP2500 is the AP200 on the wire (FINDINGS F-047, F-049): only its
     /// identity may differ, so it can't drift into its own code path.
     #[test]
     fn ap2500_profile_is_the_ap200_wire_profile() {
@@ -3517,7 +4127,7 @@ mod tests {
         assert!(detect_profile("Dec  9 2023 16:02:48  V1.05").is_none()); // AP200-format string
     }
 
-    /// Firmware update commands never reach an adapter.
+    /// Firmware update commands never reach an adapter (F-009, F-048).
     #[test]
     fn firmware_commands_are_never_sent() {
         use std::io::Read;
@@ -3558,7 +4168,7 @@ mod tests {
     /// must be recognised from ReadVersion so it never gets AP200 ProtocolIDs.
     #[test]
     fn adapter_is_detected_from_read_version() {
-        let mut b = Ap200Backend::default();
+        let mut b = J2534RpcBackend::default();
         b.apply_detected_profile("Jun 14 2025 11:13:50  V2.06"); // real AP200 string
         assert_eq!(b.profile.name, "ap200");
         b.apply_detected_profile("TopScanV9 Jan 29 2026 V1.63"); // real TopScan string
@@ -3568,13 +4178,13 @@ mod tests {
         // A same-name variant (probe --ab) is kept, not reset to the stock profile.
         let mut v = TOPSCAN_PROFILE.clone();
         v.simple_write_header = false;
-        let mut t = Ap200Backend::with_profile(v);
+        let mut t = J2534RpcBackend::with_profile(v);
         t.apply_detected_profile("TopScanV9 May 30 2023 V1.32"); // bootloader string
         assert!(!t.profile.simple_write_header);
     }
 
     /// Orphaned replies (their request already timed out) are dropped when
-    /// the next request starts, not left in the queue forever.
+    /// the next request starts, not left in the queue forever (I-002).
     #[test]
     fn orphan_frames_are_dropped_at_next_request() {
         let rec = Recorder::start();
@@ -3650,7 +4260,7 @@ mod tests {
     #[test]
     fn stream_transport_owns_the_link_and_reopens() {
         let (rec, host) = Recorder::start_unix();
-        let mut b = Ap200Backend::with_profile(TOPSCAN_PROFILE.clone()).with_stream_transport(host);
+        let mut b = J2534RpcBackend::with_profile(TOPSCAN_PROFILE.clone()).with_stream_transport(host);
         b.open().unwrap();
         assert!(b.link.as_ref().unwrap().owns_hw_link);
         assert!(b.keepalive.is_some(), "keepalive must run on a hardware link");
@@ -3674,7 +4284,7 @@ mod tests {
     fn stream_transport_without_peer_does_not_fall_back() {
         let (host, dev) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(dev);
-        let mut b = Ap200Backend::with_profile(TOPSCAN_PROFILE.clone()).with_stream_transport(host);
+        let mut b = J2534RpcBackend::with_profile(TOPSCAN_PROFILE.clone()).with_stream_transport(host);
         assert!(b.open().is_err());
         assert!(b.link.is_none());
     }
@@ -3693,7 +4303,7 @@ mod tests {
             [6u32.to_le_bytes(), 0x900u32.to_le_bytes(), 500000u32.to_le_bytes()].concat()
         );
         // No SET_CONFIGs after Connect: the vendor post-connect params aren't
-        // needed, and plain J2534-1 connects auto-bind default OBD pins.
+        // needed (FINDINGS F-037), and the Autel J1962_PINS must never be sent.
         assert!(
             !frames
                 .iter()
@@ -3705,7 +4315,7 @@ mod tests {
 
     #[test]
     fn topscan_flow_filter_records_use_shared_align4_layout() {
-        // Same filter encoding as the AP200: align-4
+        // Same filter encoding as the AP200 (FINDINGS F-037): align-4
         // records, FRAME_PAD on the flow-control filter, J2534 big-endian
         // CAN IDs passed through unchanged.
         let rec = Recorder::start();
@@ -3719,6 +4329,7 @@ mod tests {
                 &[0xFF, 0xFF, 0xFF, 0xFF],
                 &0x07E8u32.to_be_bytes(),
                 &0x07E0u32.to_be_bytes(),
+                j2534_spec::tx_flags::ISO15765_FRAME_PAD,
             )
             .unwrap();
         assert_eq!(fid, Some(0x20000000));
@@ -3768,12 +4379,15 @@ mod tests {
     }
 
     #[test]
-    fn kline_transmit_appends_checksum_in_checksum_mode() {
+    fn kline_transmit_does_not_double_append_checksum_before_autel_five_baud() {
+        // Before Autel's 0x8002 5-baud reopen (e.g. ISO9141 + FAST_INIT on
+        // Sprinter CR3, or TopScan), firmware appends the TX checksum natively
+        // (`0x08030A56`), so the host must send the un-checksummed payload.
         let rec = Recorder::start();
         let mut b = rec.backend();
         b.open().unwrap();
-        let ch = b.start_channel(j2534_spec::protocol::ISO9141, 0x0002_0000, 10_400).unwrap();
-        let m = Msg::new(j2534_spec::protocol::ISO9141, vec![0x68, 0x6A, 0xF1, 0x01, 0x00]);
+        let ch = b.start_channel(j2534_spec::protocol::ISO9141, 0x0000_1000, 10_400).unwrap();
+        let m = Msg::new(j2534_spec::protocol::ISO9141, vec![0x82, 0x12, 0xF3, 0x83, 0x00]);
         b.transmit(ch, &[m], Duration::from_millis(100)).unwrap();
         let f = rec
             .frames()
@@ -3781,12 +4395,8 @@ mod tests {
             .find(|f| f.opcode == cmd::WRITE_MSGS)
             .unwrap();
         let (wm, _) = decode_wire_msg(&f.payload[8..]).unwrap();
-        // Checksum mode: the host appends the checksum for every adapter
-        // (the AP200 firmware doesn't). Matches the expected wire record:
-        // proto=3, data 686AF10100C4, extra_data_index = 6.
         assert_eq!(wm.protocol_id, 3);
-        assert_eq!(wm.data, vec![0x68, 0x6A, 0xF1, 0x01, 0x00, 0xC4]);
-        assert_eq!(wm.extra_data_index, 6);
+        assert_eq!(wm.data, vec![0x82, 0x12, 0xF3, 0x83, 0x00]);
         b.stop_channel(ch).unwrap();
     }
 
@@ -3870,12 +4480,12 @@ mod tests {
                 }
             }
         });
-        let mut b = Ap200Backend::with_profile(TOPSCAN_PROFILE.clone())
+        let mut b = J2534RpcBackend::with_profile(TOPSCAN_PROFILE.clone())
             .with_tcp_transport(addr);
         let err = b.open().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("bootloader"), "unexpected error: {msg}");
-        assert!(msg.contains("in its bootloader") && msg.contains("Restore application firmware"), "unexpected error: {msg}");
+        assert!(msg.contains("TOPSCAN_FIRMWARE_RESTORE.md"), "unexpected error: {msg}");
         drop(b);
         let _ = h;
     }
@@ -3883,7 +4493,7 @@ mod tests {
     #[test]
     fn autel_five_baud_descriptor_preserves_custom_pin_and_baud() {
         let rec = Recorder::start();
-        let mut b = Ap200Backend::with_profile(AP2500_PROFILE.clone())
+        let mut b = J2534RpcBackend::with_profile(AP2500_PROFILE.clone())
             .with_tcp_transport(rec.addr.clone());
         b.open().unwrap();
         // T1N Sprinter ARS2 Airbag: ISO9141 + ISO9141_K_LINE_ONLY (0x1000) @ 9600 baud on Pin 13 (0x0D00).
@@ -3934,6 +4544,7 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF],
             &0x0768u32.to_be_bytes(),
             &0x0760u32.to_be_bytes(),
+            0,
         )
         .unwrap();
         let frames = rec.frames();
@@ -3955,7 +4566,7 @@ mod tests {
                 (param == j2534_spec::config::J1962_PINS).then_some(val)
             })
             .collect();
-        // TopScan uses bits 16..23 as optional pin3, so 0xFFFF_0000 must NOT be added.
+        // TopScan uses bits 16..23 as optional pin3 (0x08047220), so 0xFFFF_0000 must NOT be added.
         assert_eq!(pin_cfgs, vec![0x0000_030B]);
         b.stop_channel(ch).unwrap();
     }
@@ -3989,8 +4600,8 @@ mod tests {
         );
         b.stop_channel(ch).unwrap();
 
-        // 2. Auto-pin guard: opening ISO9141_PS (0x8002) without J1962_PINS must
-        // auto-bind default 0x070F before FIVE_BAUD_INIT (0x10000) so the channel driver is bound.
+        // 2. F-040 safety guard: opening ISO9141_PS (0x8002) without J1962_PINS must
+        // auto-bind default 0x070F before FIVE_BAUD_INIT (0x10000) so [ch + 0x178] is non-null.
         let ch2 = b
             .start_channel(j2534_spec::protocol::ISO9141_PS, 0, 10_400)
             .unwrap();
@@ -4040,6 +4651,7 @@ mod tests {
                 &[0xFF, 0xFF, 0xFF, 0xFF],
                 &[0x00, 0x00, 0x07, 0xE8],
                 &[0x00, 0x00, 0x07, 0xE0],
+                j2534_spec::tx_flags::ISO15765_FRAME_PAD,
             )
             .unwrap();
         assert_eq!(fid, Some(0x2000_0000));
@@ -4094,6 +4706,7 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF],
             &[0x00, 0x00, 0x07, 0xE8],
             &[0x00, 0x00, 0x07, 0xE0],
+            j2534_spec::tx_flags::ISO15765_FRAME_PAD,
         )
         .unwrap();
         b.stop_channel(fd_ch).unwrap();
@@ -4130,5 +4743,270 @@ mod tests {
         assert!(!AP200_PROFILE.protocols.contains(&j2534_spec::protocol::FD_CAN_PS));
         assert!(TOPSCAN_PROFILE.protocols.contains(&j2534_spec::protocol::FD_CAN_PS));
         assert!(TOPSCAN_PROFILE.protocols.contains(&j2534_spec::protocol::FD_ISO15765_PS));
+    }
+
+    /// Phase 1 (I-032, I-041): `five_baud_init` uses caller-explicit W* timers
+    /// when programmed, restores caller P1/P3/P4 + LOOPBACK after Autel `0x8002`
+    /// reopen, and replays hardware filters wiped by `0x8002`.
+    #[test]
+    fn five_baud_init_preserves_caller_timers_and_replays_filters() {
+        // 1. Autel (AP200/AP2500) path.
+        let rec = Recorder::start();
+        let mut b = J2534RpcBackend::with_profile(AP200_PROFILE.clone())
+            .with_tcp_transport(rec.addr.clone());
+        b.open().unwrap();
+        let ch = b
+            .start_channel(
+                j2534_spec::protocol::ISO14230,
+                j2534_spec::connect_flags::ISO9141_K_LINE_ONLY,
+                10_400,
+            )
+            .unwrap();
+        b.set_config(ch, j2534_spec::config::W1, 400).unwrap();
+        b.set_config(ch, j2534_spec::config::W5, 250).unwrap();
+        b.set_config(ch, j2534_spec::config::P1_MAX, 0x2A).unwrap();
+        b.set_config(ch, j2534_spec::config::P3_MIN, 0x88).unwrap();
+        b.set_config(ch, j2534_spec::config::P4_MIN, 0x14).unwrap();
+        b.set_config(ch, j2534_spec::config::LOOPBACK, 1).unwrap();
+        let fid = b
+            .start_msg_filter(ch, j2534_spec::filter::PASS_FILTER, &[0x00], &[0x00], &[], 0)
+            .unwrap()
+            .unwrap();
+
+        let kw = b.five_baud_init(ch, 0x33, Duration::from_secs(2)).unwrap();
+        assert_eq!(kw, [0x08, 0x08]);
+        b.stop_msg_filter(ch, fid).unwrap();
+        b.stop_channel(ch).unwrap();
+
+        let frames = rec.frames();
+        let pos_8002 = frames
+            .iter()
+            .position(|f| f.kind_or_status == kind::IOCTL && f.opcode == 0x8002)
+            .expect("0x8002 descriptor sent");
+        let pos_10000 = frames
+            .iter()
+            .position(|f| f.kind_or_status == kind::IOCTL && f.opcode == cmd::IOCTL_FIVE_BAUD_INIT_AUTEL)
+            .expect("0x10000 five-baud ioctl sent");
+        let cfg_pairs = |slice: &[Frame]| -> Vec<(u32, u32)> {
+            slice
+                .iter()
+                .filter(|f| f.kind_or_status == kind::IOCTL && f.opcode == cmd::IOCTL_SET_CONFIG && f.payload.len() >= 12)
+                .map(|f| {
+                    (
+                        u32::from_le_bytes(f.payload[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(f.payload[8..12].try_into().unwrap()),
+                    )
+                })
+                .collect()
+        };
+        let during_init = cfg_pairs(&frames[pos_8002 + 1..pos_10000]);
+        assert!(during_init.contains(&(j2534_spec::config::W1, 400)), "{during_init:?}");
+        assert!(during_init.contains(&(j2534_spec::config::W5, 250)), "{during_init:?}");
+        // Unset W2 still falls back to Autel default (550).
+        assert!(during_init.contains(&(j2534_spec::config::W2, 550)), "{during_init:?}");
+
+        let after_init = cfg_pairs(&frames[pos_10000 + 1..]);
+        assert!(after_init.contains(&(j2534_spec::config::P1_MAX, 0x2A)), "{after_init:?}");
+        assert!(after_init.contains(&(j2534_spec::config::P3_MIN, 0x88)), "{after_init:?}");
+        assert!(after_init.contains(&(j2534_spec::config::P4_MIN, 0x14)), "{after_init:?}");
+        assert!(after_init.contains(&(j2534_spec::config::LOOPBACK, 1)), "{after_init:?}");
+        // Hardware filter replayed after 0x8002 reopen.
+        assert!(
+            frames[pos_10000 + 1..]
+                .iter()
+                .any(|f| f.kind_or_status == kind::J2534 && f.opcode == cmd::START_MSG_FILTER),
+            "expected filter replay after Autel 0x8002 reopen"
+        );
+
+        // 2. TopScan path honors caller W1/W5 and falls back for unset W2.
+        let rec_ts = Recorder::start();
+        let mut b_ts = rec_ts.backend();
+        b_ts.open().unwrap();
+        let ch_ts = b_ts
+            .start_channel(j2534_spec::protocol::ISO9141, 0, 10_400)
+            .unwrap();
+        b_ts.set_config(ch_ts, j2534_spec::config::W1, 420).unwrap();
+        b_ts.set_config(ch_ts, j2534_spec::config::W5, 280).unwrap();
+        assert_eq!(
+            b_ts.five_baud_init(ch_ts, 0x33, Duration::from_secs(2)).unwrap(),
+            [0x08, 0x08]
+        );
+        b_ts.stop_channel(ch_ts).unwrap();
+        let ts_frames = rec_ts.frames();
+        let ts_10000 = ts_frames
+            .iter()
+            .position(|f| f.kind_or_status == kind::IOCTL && f.opcode == cmd::IOCTL_FIVE_BAUD_INIT_AUTEL)
+            .unwrap();
+        let ts_cfgs = cfg_pairs(&ts_frames[..ts_10000]);
+        assert!(ts_cfgs.contains(&(j2534_spec::config::W1, 420)));
+        assert!(ts_cfgs.contains(&(j2534_spec::config::W5, 280)));
+        assert!(ts_cfgs.contains(&(j2534_spec::config::W2, 550)));
+    }
+
+    /// Phase 1 (I-034): TopScan queues pre-pin SET_CONFIG on un-pinned `_PS`
+    /// channels until `J1962_PINS` binds, replays configs/filters/periodics
+    /// across remux reopen, and Autel rejects arbitrary non-0xFFFF upper words.
+    #[test]
+    fn topscan_remux_replays_state_and_autel_rejects_bad_pin_upper_word() {
+        let rec = Recorder::start();
+        let mut b = rec.backend();
+        b.open().unwrap();
+        let ch = b
+            .start_channel(j2534_spec::protocol::ISO15765_PS, 0, 500_000)
+            .unwrap();
+        // Pre-pin SET_CONFIG must not hit hardware before J1962_PINS binds.
+        b.set_config(ch, j2534_spec::config::LOOPBACK, 1).unwrap();
+        b.set_config(ch, j2534_spec::config::J1962_PINS, 0x060E).unwrap();
+        let fid = b
+            .start_msg_filter(
+                ch,
+                j2534_spec::filter::FLOW_CONTROL_FILTER,
+                &[0xFF; 4],
+                &[0, 0, 7, 0xE8],
+                &[0, 0, 7, 0xE0],
+                j2534_spec::tx_flags::ISO15765_FRAME_PAD,
+            )
+            .unwrap()
+            .unwrap();
+        let pid = b
+            .start_periodic_msg(ch, &Msg::new(j2534_spec::protocol::ISO15765_PS, vec![0, 0, 7, 0xE0, 0x3E, 0x00]), 2000)
+            .unwrap()
+            .unwrap();
+
+        // Remux to MS-CAN Pins 3+11 triggers DISCONNECT + CONNECT(_PS) + replay.
+        b.set_config(ch, j2534_spec::config::J1962_PINS, 0x030B).unwrap();
+        b.stop_msg_filter(ch, fid).unwrap();
+        b.stop_periodic_msg(ch, pid).unwrap();
+        b.stop_channel(ch).unwrap();
+
+        let frames = rec.frames();
+        let set_cfgs: Vec<(usize, u32, u32)> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.kind_or_status == kind::IOCTL && f.opcode == cmd::IOCTL_SET_CONFIG && f.payload.len() >= 12)
+            .map(|(i, f)| {
+                (
+                    i,
+                    u32::from_le_bytes(f.payload[4..8].try_into().unwrap()),
+                    u32::from_le_bytes(f.payload[8..12].try_into().unwrap()),
+                )
+            })
+            .collect();
+        // First SET_CONFIG on wire must be J1962_PINS=0x060E, followed by queued LOOPBACK=1.
+        assert_eq!((set_cfgs[0].1, set_cfgs[0].2), (j2534_spec::config::J1962_PINS, 0x060E));
+        assert_eq!((set_cfgs[1].1, set_cfgs[1].2), (j2534_spec::config::LOOPBACK, 1));
+        // After remux to 0x030B, LOOPBACK=1, filter, and periodic are all replayed.
+        let remux_idx = set_cfgs
+            .iter()
+            .find(|(_, p, v)| *p == j2534_spec::config::J1962_PINS && *v == 0x030B)
+            .unwrap()
+            .0;
+        assert!(set_cfgs.iter().any(|(i, p, v)| *i > remux_idx && *p == j2534_spec::config::LOOPBACK && *v == 1));
+        assert!(frames[remux_idx + 1..].iter().any(|f| f.kind_or_status == kind::J2534 && f.opcode == cmd::START_MSG_FILTER));
+        assert!(frames[remux_idx + 1..].iter().any(|f| f.kind_or_status == kind::J2534 && f.opcode == cmd::START_PERIODIC_MSG));
+
+        // Clearing TopScan 3rd K-line pin (0x000F_0700 -> 0x0000_0700) must reopen and send 0x0700 (audit M-4a).
+        let rec_p3 = Recorder::start();
+        let mut b_p3 = rec_p3.backend();
+        b_p3.open().unwrap();
+        let kch = b_p3.start_channel(j2534_spec::protocol::ISO9141_PS, 0, 10_400).unwrap();
+        b_p3.set_config(kch, j2534_spec::config::J1962_PINS, 0x000F_0700).unwrap();
+        b_p3.set_config(kch, j2534_spec::config::J1962_PINS, 0x0000_0700).unwrap();
+        b_p3.stop_channel(kch).unwrap();
+        let p3_vals: Vec<u32> = rec_p3
+            .frames()
+            .into_iter()
+            .filter(|f| {
+                f.kind_or_status == kind::IOCTL
+                    && f.opcode == cmd::IOCTL_SET_CONFIG
+                    && f.payload.len() >= 12
+                    && u32::from_le_bytes(f.payload[4..8].try_into().unwrap())
+                        == j2534_spec::config::J1962_PINS
+            })
+            .map(|f| u32::from_le_bytes(f.payload[8..12].try_into().unwrap()))
+            .collect();
+        assert_eq!(p3_vals, vec![0x000F_0700, 0x0000_0700]);
+
+        // Autel rejects non-0xFFFF non-zero upper word on J1962_PINS.
+        let rec_ap = Recorder::start();
+        let mut b_ap = J2534RpcBackend::with_profile(AP200_PROFILE.clone())
+            .with_tcp_transport(rec_ap.addr.clone());
+        b_ap.open().unwrap();
+        let ch_ap = b_ap.start_channel(j2534_spec::protocol::ISO14230_PS, 0, 10_400).unwrap();
+        assert!(matches!(
+            b_ap.set_config(ch_ap, j2534_spec::config::J1962_PINS, 0x1234_0B00),
+            Err(BackendError::InvalidParam(_))
+        ));
+        b_ap.stop_channel(ch_ap).unwrap();
+    }
+
+    /// Phase 1 (I-035, I-036): `start_msg_filter` preserves caller `TxFlags`
+    /// (`CAN_29BIT_ID`, `ISO15765_ADDR_TYPE`) and `start_periodic_msg` appends
+    /// the K-line TX checksum on checksum-mode channels.
+    #[test]
+    fn filter_preserves_tx_flags_and_periodic_kline_appends_checksum() {
+        let rec = Recorder::start();
+        let mut b = J2534RpcBackend::with_profile(AP200_PROFILE.clone())
+            .with_tcp_transport(rec.addr.clone());
+        b.open().unwrap();
+
+        let can_ch = b
+            .start_channel(j2534_spec::protocol::CAN, j2534_spec::connect_flags::CAN_29BIT_ID, 500_000)
+            .unwrap();
+        let flags_29 = j2534_spec::tx_flags::CAN_29BIT_ID | j2534_spec::tx_flags::ISO15765_ADDR_TYPE;
+        b.start_msg_filter(
+            can_ch,
+            j2534_spec::filter::PASS_FILTER,
+            &[0x1F, 0xFF, 0xFF, 0xFF],
+            &[0x18, 0xDA, 0xF1, 0x10],
+            &[],
+            flags_29,
+        )
+        .unwrap();
+        b.stop_channel(can_ch).unwrap();
+
+        let k_ch = b.start_channel(j2534_spec::protocol::ISO9141, 0, 10_400).unwrap();
+        // Simulate Autel 0x8002 5-baud reopen enabling host TX checksum mode.
+        b.kline_tx_checksum_channels.insert(k_ch.0);
+        let req = Msg::new(j2534_spec::protocol::ISO9141, vec![0x68, 0x6A, 0xF1, 0x01, 0x00]);
+        b.start_periodic_msg(k_ch, &req, 1500).unwrap();
+        b.stop_channel(k_ch).unwrap();
+
+        // Unpadded ISO-TP FLOW_CONTROL_FILTER (tx_flags=0) stays 0 on the wire (audit M-2).
+        let iso_ch = b.start_channel(j2534_spec::protocol::ISO15765, 0, 500_000).unwrap();
+        b.start_msg_filter(
+            iso_ch,
+            j2534_spec::filter::FLOW_CONTROL_FILTER,
+            &[0xFF; 4],
+            &[0, 0, 7, 0xE8],
+            &[0, 0, 7, 0xE0],
+            0,
+        )
+        .unwrap();
+        b.stop_channel(iso_ch).unwrap();
+
+        let frames = rec.frames();
+        let flt = frames
+            .iter()
+            .find(|f| f.channel_id == can_ch.0 && f.opcode == cmd::START_MSG_FILTER)
+            .unwrap();
+        let (mask_msg, _) = decode_wire_msg(&flt.payload[4..]).unwrap();
+        assert_eq!(mask_msg.tx_flags, flags_29);
+
+        let iso_flt = frames
+            .iter()
+            .find(|f| f.channel_id == iso_ch.0 && f.opcode == cmd::START_MSG_FILTER)
+            .unwrap();
+        let (iso_mask_msg, _) = decode_wire_msg(&iso_flt.payload[4..]).unwrap();
+        assert_eq!(iso_mask_msg.tx_flags, 0);
+
+        let per = frames
+            .iter()
+            .find(|f| f.channel_id == k_ch.0 && f.opcode == cmd::START_PERIODIC_MSG)
+            .unwrap();
+        let (per_msg, _) = decode_wire_msg(&per.payload[4..]).unwrap();
+        let expected_cs = kline_checksum(&[0x68, 0x6A, 0xF1, 0x01, 0x00]);
+        assert_eq!(per_msg.data, vec![0x68, 0x6A, 0xF1, 0x01, 0x00, expected_cs]);
+        assert_eq!(per_msg.extra_data_index, 6);
     }
 }

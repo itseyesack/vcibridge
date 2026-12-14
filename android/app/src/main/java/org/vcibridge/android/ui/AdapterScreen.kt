@@ -31,8 +31,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -53,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.vcibridge.android.Consent
 import org.vcibridge.android.Dev
 import org.vcibridge.android.Link
 import org.vcibridge.android.LinkUi
@@ -178,6 +182,123 @@ fun AdapterScreen(modifier: Modifier, granted: Boolean, requestPermissions: () -
                     }
                 }
                 if (showOthers) items(others, key = { it.address }) { DeviceRow(it, link, busy) }
+            }
+        }
+        item { ClientProfilesSection() }
+    }
+}
+
+@Composable
+private fun ClientProfilesSection() {
+    val ctx = LocalContext.current
+    var autoMatch by remember { mutableStateOf(Consent.autoMatchClients(ctx)) }
+    var grantedApps by remember { mutableStateOf(Consent.granted(ctx)) }
+    val personas = remember {
+        VciCore.availablePersonas()
+            .lineSequence()
+            .mapNotNull { line ->
+                val parts = line.split('\t')
+                if (parts.size >= 2) parts[0] to parts[1] else null
+            }
+            .toList()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionTitle("Client apps & personas")
+        Card(
+            Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Palette.Surface, contentColor = Palette.Text),
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-match known software", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        if (autoMatch) {
+                            "Known apps use their recommended persona; others get Standard J2534-2."
+                        } else {
+                            "Off: every app receives strict Standard J2534-2 unless manually set."
+                        },
+                        color = Palette.Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = autoMatch,
+                    onCheckedChange = {
+                        autoMatch = it
+                        Consent.setAutoMatchClients(ctx, it)
+                    },
+                )
+            }
+        }
+        if (grantedApps.isEmpty()) {
+            Text(
+                "No client apps authorized yet. Approved apps appear here to choose a persona.",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            for (pkg in grantedApps) {
+                var selected by remember(pkg) { mutableStateOf(Consent.clientPersona(ctx, pkg)) }
+                var menuOpen by remember(pkg) { mutableStateOf(false) }
+                val label = remember(pkg) { Consent.appLabel(ctx, pkg) }
+                val activeLabel = selected?.let { id ->
+                    personas.firstOrNull { it.first == id }?.second ?: id
+                } ?: if (autoMatch) "Auto" else "Standard"
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Palette.Surface)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label, style = MaterialTheme.typography.bodyLarge)
+                        if (label != pkg) {
+                            Text(pkg, color = Palette.Muted, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                    Box {
+                        OutlinedButton(onClick = { menuOpen = true }) {
+                            Text(activeLabel)
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (autoMatch) "Auto (recommended)" else "Default (Standard J2534-2)") },
+                                onClick = {
+                                    selected = null
+                                    Consent.setClientPersona(ctx, pkg, null)
+                                    menuOpen = false
+                                },
+                            )
+                            for ((pid, plabel) in personas) {
+                                DropdownMenuItem(
+                                    text = { Text(plabel) },
+                                    onClick = {
+                                        selected = pid
+                                        Consent.setClientPersona(ctx, pkg, pid)
+                                        menuOpen = false
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Revoke access", color = Palette.Red) },
+                                onClick = {
+                                    Consent.revoke(ctx, pkg)
+                                    Consent.setClientPersona(ctx, pkg, null)
+                                    grantedApps = Consent.granted(ctx)
+                                    menuOpen = false
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
     }

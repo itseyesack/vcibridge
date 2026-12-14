@@ -51,12 +51,13 @@ pub fn run(out: &mut dyn FnMut(&str)) -> i32 {
     let (irc, ich) = engine::connect(1, protocol::ISO15765, connect_flags::CAN_ID_BOTH, 500_000);
     say(format!("ISO15765_PS (0x8005 @ 500k, Pins 6/14): connect rc={irc} ch={ich}"));
     if irc == 0 {
-        let (frc, fid) = engine::start_msg_filter(
+        let (frc, fid) = engine::start_msg_filter_with_flags(
             ich,
             filter::FLOW_CONTROL_FILTER,
             &[0xFF, 0xFF, 0xFF, 0xFF],
             &0x07E8u32.to_be_bytes(),
             &0x07E0u32.to_be_bytes(),
+            tx_flags::ISO15765_FRAME_PAD,
         );
         say(format!("  FLOW_CONTROL_FILTER (7E8->7E0): rc={frc} id=0x{fid:x}"));
         for (name, pdu) in [

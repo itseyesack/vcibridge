@@ -1,4 +1,4 @@
-//! Per-user connection-manager settings (`docs/MANAGER_OPTIONS.md`).
+//! Per-user connection-manager settings (docs/MANAGER_OPTIONS.md, T-045).
 //!
 //! Manager-only: included by `src/bin/manager.rs` via `#[path]`, never by the
 //! library, so the J2534 DLL stays stateless. A tiny JSON reader/writer keeps
@@ -12,237 +12,7 @@
 //! variable > per-adapter value > per-kind value > profile default.
 
 use std::path::PathBuf;
-
-// ---------------------------------------------------------------- JSON
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    pub fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-
-    fn write(&self, out: &mut String, indent: usize) {
-        let pad = |n: usize| "  ".repeat(n);
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 9.0e15 {
-                    out.push_str(&format!("{}", *n as i64));
-                } else {
-                    out.push_str(&format!("{n}"));
-                }
-            }
-            Json::Str(s) => write_str(out, s),
-            Json::Arr(v) if v.is_empty() => out.push_str("[]"),
-            Json::Arr(v) => {
-                out.push_str("[\n");
-                for (i, x) in v.iter().enumerate() {
-                    out.push_str(&pad(indent + 1));
-                    x.write(out, indent + 1);
-                    out.push_str(if i + 1 < v.len() { ",\n" } else { "\n" });
-                }
-                out.push_str(&pad(indent));
-                out.push(']');
-            }
-            Json::Obj(kv) if kv.is_empty() => out.push_str("{}"),
-            Json::Obj(kv) => {
-                out.push_str("{\n");
-                for (i, (k, x)) in kv.iter().enumerate() {
-                    out.push_str(&pad(indent + 1));
-                    write_str(out, k);
-                    out.push_str(": ");
-                    x.write(out, indent + 1);
-                    out.push_str(if i + 1 < kv.len() { ",\n" } else { "\n" });
-                }
-                out.push_str(&pad(indent));
-                out.push('}');
-            }
-        }
-    }
-
-    pub fn to_pretty(&self) -> String {
-        let mut s = String::new();
-        self.write(&mut s, 0);
-        s.push('\n');
-        s
-    }
-}
-
-fn write_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// Parse a JSON document. Returns `None` on any syntax error.
-pub fn parse(text: &str) -> Option<Json> {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
-    let v = p.value()?;
-    p.ws();
-    (p.i == p.s.len()).then_some(v)
-}
-
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-impl Parser<'_> {
-    fn ws(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn eat(&mut self, lit: &str) -> bool {
-        if self.s[self.i..].starts_with(lit.as_bytes()) {
-            self.i += lit.len();
-            true
-        } else {
-            false
-        }
-    }
-    fn value(&mut self) -> Option<Json> {
-        self.ws();
-        match *self.s.get(self.i)? {
-            b'n' => self.eat("null").then_some(Json::Null),
-            b't' => self.eat("true").then_some(Json::Bool(true)),
-            b'f' => self.eat("false").then_some(Json::Bool(false)),
-            b'"' => self.string().map(Json::Str),
-            b'[' => {
-                self.i += 1;
-                let mut v = Vec::new();
-                self.ws();
-                if self.eat("]") {
-                    return Some(Json::Arr(v));
-                }
-                loop {
-                    v.push(self.value()?);
-                    self.ws();
-                    if self.eat(",") {
-                        continue;
-                    }
-                    return self.eat("]").then_some(Json::Arr(v));
-                }
-            }
-            b'{' => {
-                self.i += 1;
-                let mut kv = Vec::new();
-                self.ws();
-                if self.eat("}") {
-                    return Some(Json::Obj(kv));
-                }
-                loop {
-                    self.ws();
-                    let k = self.string()?;
-                    self.ws();
-                    if !self.eat(":") {
-                        return None;
-                    }
-                    kv.push((k, self.value()?));
-                    self.ws();
-                    if self.eat(",") {
-                        continue;
-                    }
-                    return self.eat("}").then_some(Json::Obj(kv));
-                }
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.s.len() && b"+-0123456789.eE".contains(&self.s[self.i]) {
-                    self.i += 1;
-                }
-                std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok().map(Json::Num)
-            }
-        }
-    }
-    fn string(&mut self) -> Option<String> {
-        if !self.eat("\"") {
-            return None;
-        }
-        let mut out = String::new();
-        loop {
-            let c = *self.s.get(self.i)?;
-            self.i += 1;
-            match c {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let e = *self.s.get(self.i)?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(self.s.get(self.i..self.i + 4)?).ok()?;
-                            self.i += 4;
-                            out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => {
-                    // Copy the full UTF-8 sequence starting at this byte.
-                    let start = self.i - 1;
-                    let len = match c {
-                        0x00..=0x7F => 1,
-                        0xC0..=0xDF => 2,
-                        0xE0..=0xEF => 3,
-                        _ => 4,
-                    };
-                    let chunk = std::str::from_utf8(self.s.get(start..start + len)?).ok()?;
-                    out.push_str(chunk);
-                    self.i = start + len;
-                }
-            }
-        }
-    }
-}
+pub use vcibridge::json::{parse, Json};
 
 // ------------------------------------------------------------- settings
 
@@ -268,6 +38,19 @@ pub struct AdapterRecord {
     pub fw_state: String,
 }
 
+/// One tracked client application (discovered via `/api/clients/resolve` or
+/// manually configured with a persona override).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ClientRecord {
+    /// Stable client key: rule id (e.g. `"mercedes-das"`) or exe/package name.
+    pub key: String,
+    /// Human-readable label shown in the UI.
+    pub label: String,
+    /// Manual persona override ID (`None` = follow `auto_match_clients` / default).
+    pub persona: Option<String>,
+    pub last_seen_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// Global: connect at startup (the `--connect` flag also turns it on).
@@ -278,11 +61,17 @@ pub struct Settings {
     pub rpc_trace: bool,
     /// Global: listen on all interfaces (the `--listen-all` flag also turns it on).
     pub listen_all: bool,
+    /// Global: automatically match known diagnostic clients to their recommended
+    /// compatibility persona (default true; when false, all clients receive
+    /// strict `standard-j2534-2` unless manually overridden).
+    pub auto_match_clients: bool,
     /// The most recently connected adapter (MAC).
     pub last_adapter: Option<String>,
     /// Per-kind defaults. Reserved: no per-kind options yet; kept as written.
     pub kinds: Json,
     pub adapters: Vec<AdapterRecord>,
+    /// Discovered clients and per-client persona overrides.
+    pub clients: Vec<ClientRecord>,
 }
 
 impl Default for Settings {
@@ -292,9 +81,11 @@ impl Default for Settings {
             bind: "last_used".into(),
             rpc_trace: false,
             listen_all: false,
+            auto_match_clients: true,
             last_adapter: None,
             kinds: Json::Obj(Vec::new()),
             adapters: Vec::new(),
+            clients: Vec::new(),
         }
     }
 }
@@ -330,6 +121,10 @@ impl Settings {
             s.bind = g.get("bind").and_then(Json::as_str).unwrap_or(&s.bind).to_string();
             s.rpc_trace = g.get("rpc_trace").and_then(Json::as_bool).unwrap_or(false);
             s.listen_all = g.get("listen_all").and_then(Json::as_bool).unwrap_or(false);
+            s.auto_match_clients = g
+                .get("auto_match_clients")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
         }
         s.last_adapter = j.get("last_adapter").and_then(Json::as_str).map(str::to_string);
         if let Some(k) = j.get("kinds") {
@@ -350,6 +145,32 @@ impl Settings {
                     auto_connect: a.get("auto_connect").and_then(Json::as_bool).unwrap_or(true),
                     pin_override: parse_pins(a.get("pin_override")),
                     fw_state: f("fw_state"),
+                });
+            }
+        }
+        if let Some(Json::Arr(list)) = j.get("clients") {
+            for c in list {
+                let key = c.get("key").and_then(Json::as_str).unwrap_or("").to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let label = c
+                    .get("label")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&key)
+                    .to_string();
+                let persona = c
+                    .get("persona")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let last_seen_ms = c.get("last_seen").and_then(Json::as_u64).unwrap_or(0);
+                s.clients.push(ClientRecord {
+                    key,
+                    label,
+                    persona,
+                    last_seen_ms,
                 });
             }
         }
@@ -380,6 +201,21 @@ impl Settings {
                 ])
             })
             .collect();
+        let clients = self
+            .clients
+            .iter()
+            .map(|c| {
+                Json::Obj(vec![
+                    ("key".into(), st(&c.key)),
+                    ("label".into(), st(&c.label)),
+                    (
+                        "persona".into(),
+                        c.persona.as_deref().map(st).unwrap_or(Json::Null),
+                    ),
+                    ("last_seen".into(), Json::Num(c.last_seen_ms as f64)),
+                ])
+            })
+            .collect();
         Json::Obj(vec![
             ("version".into(), Json::Num(1.0)),
             (
@@ -389,6 +225,7 @@ impl Settings {
                     ("bind".into(), st(&self.bind)),
                     ("rpc_trace".into(), Json::Bool(self.rpc_trace)),
                     ("listen_all".into(), Json::Bool(self.listen_all)),
+                    ("auto_match_clients".into(), Json::Bool(self.auto_match_clients)),
                 ]),
             ),
             (
@@ -397,6 +234,7 @@ impl Settings {
             ),
             ("kinds".into(), self.kinds.clone()),
             ("adapters".into(), Json::Arr(adapters)),
+            ("clients".into(), Json::Arr(clients)),
         ])
     }
 
@@ -447,9 +285,43 @@ impl Settings {
         let want = mac_norm(mac);
         self.adapters.iter().find(|a| !a.mac.is_empty() && mac_norm(&a.mac) == want)
     }
+
+    pub fn client(&self, key: &str) -> Option<&ClientRecord> {
+        self.clients
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case(key))
+    }
+
+    pub fn upsert_client(&mut self, key: &str, label: &str, now_ms: u64) -> &mut ClientRecord {
+        if let Some(pos) = self
+            .clients
+            .iter()
+            .position(|c| c.key.eq_ignore_ascii_case(key))
+        {
+            let c = &mut self.clients[pos];
+            if !label.is_empty() {
+                c.label = label.to_string();
+            }
+            if now_ms > 0 {
+                c.last_seen_ms = now_ms;
+            }
+            return &mut self.clients[pos];
+        }
+        self.clients.push(ClientRecord {
+            key: key.to_string(),
+            label: if label.is_empty() {
+                key.to_string()
+            } else {
+                label.to_string()
+            },
+            persona: None,
+            last_seen_ms: now_ms,
+        });
+        self.clients.last_mut().unwrap()
+    }
 }
 
-/// `aa-bb-cc-…` and `AA:BB:CC:…` compare equal.
+/// `90-e2-fc-…` and `90:E2:FC:…` compare equal.
 pub fn mac_norm(mac: &str) -> String {
     mac.replace('-', ":").to_ascii_uppercase()
 }
@@ -474,11 +346,18 @@ mod tests {
     fn settings_roundtrip_and_defaults() {
         let mut s = Settings::default();
         s.auto_connect = true;
-        s.last_adapter = Some("AA:BB:CC:44:55:66".into());
+        s.auto_match_clients = false;
+        s.last_adapter = Some("02:00:00:00:00:02".into());
+        s.clients.push(ClientRecord {
+            key: "mercedes-das".into(),
+            label: "Mercedes DAS / Xentry".into(),
+            persona: Some("das-partj".into()),
+            last_seen_ms: 123456,
+        });
         s.adapters.push(AdapterRecord {
             kind: "ap200".into(),
-            name: "AP-DEMO00000001".into(),
-            mac: "aa-bb-cc-11-22-33".into(),
+            name: "AP-000000000001".into(),
+            mac: "02-00-00-00-00-01".into(),
             auto_connect: true,
             pin_override: Some(0x070F),
             fw_state: "application".into(),
@@ -486,7 +365,7 @@ mod tests {
         });
         let back = Settings::from_json(&parse(&s.to_json().to_pretty()).unwrap());
         assert_eq!(back, s);
-        assert_eq!(back.adapter("AA:BB:CC:11:22:33").unwrap().pin_override, Some(0x070F));
+        assert_eq!(back.adapter("02:00:00:00:00:01").unwrap().pin_override, Some(0x070F));
         // Missing fields fall back to defaults; a missing adapter auto_connect means true.
         let partial = Settings::from_json(&parse(r#"{"adapters":[{"kind":"topscan","mac":"x"}]}"#).unwrap());
         assert_eq!(partial.bind, "last_used");

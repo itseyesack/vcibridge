@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the J2534 core (libvcibridge.so) for Android.
+# Build the J2534 core (libvcibridge.so) for Android (T-061).
 #
 #   scripts/build_android.sh            # release, arm64-v8a + x86_64 (emulator)
 #   scripts/build_android.sh --debug

@@ -26,6 +26,11 @@ class PassThruService : Service() {
                 putString(PassThru.KEY_DEVICE_NAME, ui.dev?.name)
                 putString(PassThru.KEY_FIRMWARE, ui.firmware)
                 putString(PassThru.KEY_ACTIVE_CLIENT, VciCore.sessionClient())
+                putString(PassThru.KEY_ADAPTER_PROFILE, ui.dev?.profile)
+                putString(PassThru.KEY_ACTIVE_PERSONA, VciCore.activePersona())
+                if (ui.phase == Phase.Connected) {
+                    putIntArray(PassThru.KEY_PROTOCOLS, VciCore.supportedProtocols())
+                }
             }
         }
 
@@ -77,7 +82,13 @@ class PassThruService : Service() {
             }
 
             val (ours, theirs) = ParcelFileDescriptor.createSocketPair()
-            val rc = VciCore.serveSession(ours.detachFd(), label, pkg)
+            val rc = VciCore.serveSessionWithPersona(
+                ours.detachFd(),
+                label,
+                pkg,
+                Consent.autoMatchClients(ctx),
+                Consent.clientPersona(ctx, pkg),
+            )
             if (rc != 0) {
                 theirs.close()
                 val active = VciCore.sessionClient() ?: "another app"

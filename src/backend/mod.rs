@@ -142,14 +142,33 @@ pub struct BackendInfo {
     pub name: String,
     /// Human-readable device description.
     pub description: String,
-    /// Firmware version string, at most 8 chars including NUL.
+    /// Firmware version string, up to 80 chars including NUL (J2534-1 `MAX_VER_LEN`).
     pub firmware_version: String,
     /// Protocols this backend can serve, as `j2534_spec::protocol` ids.
     pub protocols: Vec<u32>,
+    /// True if the physical adapter has an electronic J1962 pin multiplexer.
+    pub pin_mux: bool,
     /// True if `receive` already fills `Msg::timestamp` from [`rx_timestamp_us`]
     /// at the moment the message arrived. Otherwise the engine stamps it when
     /// the application reads it.
     pub stamps_rx_time: bool,
+    /// Per-channel MCU `FLOW_CONTROL_FILTER` table capacity (FINDINGS F-069).
+    pub max_flow_control_filters: u32,
+    /// Per-channel MCU `PASS_FILTER` table capacity (FINDINGS F-069).
+    pub max_pass_filters: u32,
+    /// Per-channel MCU `BLOCK_FILTER` table capacity (FINDINGS F-069).
+    pub max_block_filters: u32,
+    /// Per-channel MCU hardware-offloaded periodic message capacity (FINDINGS F-069).
+    /// The engine overflows additional periodics to host scheduling up to J2534's 10.
+    pub max_periodic_msgs: u32,
+    /// Total simultaneous physical hardware channel slots on the MCU (FINDINGS F-069).
+    pub max_hw_channels: u32,
+    /// Independent physical CAN controllers (1 = AP200/AP2500 `CAN1`;
+    /// 2 = TopScan `CAN0` dedicated `6+14` + `CAN1` muxed pins, FINDINGS F-069).
+    pub max_can_controllers: u32,
+    /// When `max_can_controllers >= 2`, pin pair hardwired to `CAN0` (TopScan `0x060E`).
+    /// Non-matching muxed pin pairs share `CAN1`.
+    pub dedicated_can0_pins: Option<u32>,
 }
 
 /// Process-wide clock origin for J2534 `Timestamp`s. Set once at first use and
@@ -280,8 +299,9 @@ pub trait VciBackend: Send {
         mask: &[u8],
         pattern: &[u8],
         flow_control: &[u8],
+        tx_flags: u32,
     ) -> BackendResult<Option<u32>> {
-        let _ = (channel, filter_type, mask, pattern, flow_control);
+        let _ = (channel, filter_type, mask, pattern, flow_control, tx_flags);
         Ok(None)
     }
 
@@ -319,9 +339,9 @@ pub trait VciBackend: Send {
     }
 }
 
-pub mod ap200;
 pub mod common;
+pub mod j2534_rpc;
 pub mod mock;
 pub mod topscan;
 
-pub use ap200::device_serial;
+pub use j2534_rpc::device_serial;

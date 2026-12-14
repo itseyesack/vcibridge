@@ -370,7 +370,15 @@ impl VciBackend for MockBackend {
                 protocol::CAN_FD_PS_ALT,
                 protocol::ISO15765_FD_PS_ALT,
             ],
+            pin_mux: true,
             stamps_rx_time: false,
+            max_flow_control_filters: 16,
+            max_pass_filters: 10,
+            max_block_filters: 10,
+            max_periodic_msgs: 10,
+            max_hw_channels: 3,
+            max_can_controllers: 2,
+            dedicated_can0_pins: Some(0x060E),
         }
     }
 

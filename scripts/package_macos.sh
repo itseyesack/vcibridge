@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "VCI Bridge.app" and a zip of it in dist/.
+# Build "VCI Bridge.app" and a zip of it in dist/ (project T-054).
 #
 #   scripts/package_macos.sh [--target <rust-triple>]
 #

@@ -22,6 +22,8 @@ import java.security.MessageDigest
  */
 object Consent {
     private const val PREFS = "consent"
+    private const val PROFILE_PREFS = "client_profiles"
+    private const val KEY_AUTO_MATCH = "_auto_match_clients"
     const val EXTRA_PACKAGE = "package"
     const val EXTRA_ACTIVE_CLIENT = "active_client"
 
@@ -36,9 +38,34 @@ object Consent {
         Link.log("Allowed ${appLabel(ctx, pkg)} ($pkg) to use the adapter")
     }
 
-    fun revoke(ctx: Context, pkg: String) = prefs(ctx).edit().remove(pkg).apply()
+    fun revoke(ctx: Context, pkg: String) {
+        prefs(ctx).edit().remove(pkg).apply()
+        profilePrefs(ctx).edit().remove("label:$pkg").apply()
+    }
 
     fun granted(ctx: Context): List<String> = prefs(ctx).all.keys.sorted()
+
+    fun autoMatchClients(ctx: Context): Boolean =
+        profilePrefs(ctx).getBoolean(KEY_AUTO_MATCH, true)
+
+    fun setAutoMatchClients(ctx: Context, enabled: Boolean) {
+        profilePrefs(ctx).edit().putBoolean(KEY_AUTO_MATCH, enabled).apply()
+    }
+
+    fun clientPersona(ctx: Context, pkg: String): String? =
+        profilePrefs(ctx).getString("pkg:$pkg", null)?.takeIf { it.isNotBlank() }
+
+    fun setClientPersona(ctx: Context, pkg: String, personaId: String?) {
+        val ed = profilePrefs(ctx).edit()
+        if (personaId.isNullOrBlank()) {
+            ed.remove("pkg:$pkg")
+        } else {
+            ed.putString("pkg:$pkg", personaId)
+        }
+        ed.apply()
+    }
+
+    private fun profilePrefs(ctx: Context) = ctx.getSharedPreferences(PROFILE_PREFS, Context.MODE_PRIVATE)
 
     fun requestIntent(ctx: Context, pkg: String): PendingIntent = PendingIntent.getActivity(
         ctx, pkg.hashCode(),
@@ -54,11 +81,18 @@ object Consent {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun appLabel(ctx: Context, pkg: String): String = try {
-        val pm = ctx.packageManager
-        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-    } catch (_: PackageManager.NameNotFoundException) {
-        pkg
+    fun appLabel(ctx: Context, pkg: String): String {
+        val resolved = try {
+            val pm = ctx.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().takeIf { it.isNotBlank() }
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+        if (resolved != null) {
+            profilePrefs(ctx).edit().putString("label:$pkg", resolved).apply()
+            return resolved
+        }
+        return profilePrefs(ctx).getString("label:$pkg", null)?.takeIf { it.isNotBlank() } ?: pkg
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

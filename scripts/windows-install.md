@@ -8,7 +8,9 @@ INSTALL (pick one)
 1. MSI (simplest): VCI-Bridge-<version>-x64.msi on 64-bit Windows (installs
    the 64-bit and the 32-bit driver; DAS/Xentry are 32-bit),
    VCI-Bridge-<version>-x86.msi on 32-bit Windows. After installing, it
-   points DAS/Xentry at the "VCI Bridge" device and starts the tray.
+   points DAS/Xentry and FORScan at the "VCI Bridge" device, sets log folder
+   permissions, and starts the tray (silent installs via `msiexec /i ... /qn`
+   skip the interactive dialog and tray launch).
 
 2. Zip + script (the tested path, and reversible): unzip
    VCI-Bridge-<version>-windows.zip, then in an elevated PowerShell:

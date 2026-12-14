@@ -11,7 +11,7 @@ fn main() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if target_os == "macos" {
-        // Native Bluetooth RFCOMM transport (src/backend/ap200/rfcomm.rs)
+        // Native Bluetooth RFCOMM transport (src/backend/j2534_rpc/rfcomm.rs)
         // talks to IOBluetooth through raw ObjC runtime FFI.
         println!("cargo:rustc-link-lib=framework=IOBluetooth");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");

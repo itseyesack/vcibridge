@@ -3,8 +3,9 @@
 //! The TopScan speaks the **same J2534-RPC wire protocol as the Autel AP200**:
 //! the outer framing, CRC32-C trailer, RPC opcodes, RX pump, filters and
 //! ioctls are all shared. This module is therefore a thin wrapper around
-//! [`crate::backend::ap200::Ap200Backend`] parameterised with
-//! [`TOPSCAN_PROFILE`]. See `docs/ADAPTERS_AND_LINEAGE.md` for profile details.
+//! [`crate::backend::j2534_rpc::J2534RpcBackend`] parameterised with
+//! [`TOPSCAN_PROFILE`]. The proven profile differences and how they were
+//! tested are in `project/vci/topscan.md` (FINDINGS F-001, F-033, F-037).
 //!
 //! # Transport
 //!
@@ -22,7 +23,7 @@
 //! session, and sending those commands already bricked this adapter into its
 //! bootloader once. This backend never sends them, and nothing here should:
 //! if a device is stuck in the bootloader, `open()` detects it (ReadVersion
-//! status 1) and refuses to operate until application firmware is restored.
+//! status 1) and points at `docs/TOPSCAN_FIRMWARE_RESTORE.md`.
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -36,16 +37,16 @@
 //    `vcibridge-manager`), or a serial device path (e.g. `COM7`).
 //    `VCIBRIDGE_TOPSCAN_MAC` overrides only the RFCOMM device address.
 // 2. macOS: the native IOBluetooth RFCOMM transport
-//    (`src/backend/ap200/rfcomm.rs`), device discovered from the paired
+//    (`src/backend/j2534_rpc/rfcomm.rs`), device discovered from the paired
 //    list by name hints, MAC via `VCIBRIDGE_TOPSCAN_MAC` if set.
 // 3. An auto-discovered SPP serial port whose name matches the adapter.
 // 4. Native RFCOMM discovery at `open()` time (fails cleanly if the adapter
-//    isn't paired).
+//    isn't paired; non-macOS: not supported yet, see ISSUES/TASKS T-020).
 //
 // Only one RFCOMM client may hold the adapter at a time — if the Topdon
 // phone app is connected, disconnect it first.
 
-use super::ap200::{Ap200Backend, TOPSCAN_PROFILE};
+use super::j2534_rpc::{J2534RpcBackend, TOPSCAN_PROFILE};
 use super::{BackendInfo, BackendResult, VciBackend};
 
 /// Transport override from `VCIBRIDGE_TOPSCAN_PORT` (a bare `host:port`,
@@ -75,7 +76,7 @@ pub fn serial_port() -> Option<std::path::PathBuf> {
 
 /// TopScan backend: the shared J2534-RPC backend with the TopScan device
 /// profile and the best available transport (native RFCOMM, serial, or TCP).
-pub struct TopscanBackend(Ap200Backend);
+pub struct TopscanBackend(J2534RpcBackend);
 
 impl Default for TopscanBackend {
     fn default() -> Self {
@@ -86,9 +87,9 @@ impl Default for TopscanBackend {
 impl TopscanBackend {
     /// The TopScan transport selection with a caller-supplied profile. Used by
     /// `vcibridge-probe run --topscan --ab ...` to A/B one profile row at a
-    /// time against the AP200 value; everything else is identical.
-    pub fn with_profile(profile: super::ap200::DeviceProfile) -> Self {
-        let backend = Ap200Backend::with_profile(profile);
+    /// time against the AP200 value (T-012); everything else is identical.
+    pub fn with_profile(profile: super::j2534_rpc::DeviceProfile) -> Self {
+        let backend = J2534RpcBackend::with_profile(profile);
         match transport_override() {
             Some(addr) if addr.starts_with("rfcomm://") => {
                 TopscanBackend(backend.with_transport_override(addr))
@@ -101,12 +102,12 @@ impl TopscanBackend {
                 // macOS: the native IOBluetooth RFCOMM transport is the only
                 // one that carries bytes (the SPP tty is a phantom). The tty
                 // doesn't need to be opened first: the full vehicle suite
-                // passes without it.
+                // passes without it (FINDINGS F-042).
                 #[cfg(target_os = "macos")]
                 {
                     let hints = TOPSCAN_PROFILE.bt_hints;
                     if let Some(mac) =
-                        super::ap200::rfcomm::discover(hints).or_else(|| mac_from_env())
+                        super::j2534_rpc::rfcomm::discover(hints).or_else(|| mac_from_env())
                     {
                         return TopscanBackend(
                             backend.with_rfcomm_transport(Some(mac.as_str()), None),
@@ -212,8 +213,10 @@ impl VciBackend for TopscanBackend {
         mask: &[u8],
         pattern: &[u8],
         flow_control: &[u8],
+        tx_flags: u32,
     ) -> BackendResult<Option<u32>> {
-        self.0.start_msg_filter(channel, filter_type, mask, pattern, flow_control)
+        self.0
+            .start_msg_filter(channel, filter_type, mask, pattern, flow_control, tx_flags)
     }
     fn stop_msg_filter(&mut self, channel: super::BackendChannel, hw_filter_id: u32) -> BackendResult<()> {
         self.0.stop_msg_filter(channel, hw_filter_id)
@@ -239,7 +242,7 @@ impl VciBackend for TopscanBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ap200::{
+    use super::super::j2534_rpc::{
         decode_wire_msg, encode_wire_msg, TOPSCAN_PROFILE,
     };
     use super::super::Msg;
@@ -256,7 +259,7 @@ mod tests {
         assert_eq!((TOPSCAN_PROFILE.wire_proto)(6), 6); // ISO15765 (auto-binds CAN0 6/14)
         assert_eq!((TOPSCAN_PROFILE.wire_proto)(3), 3); // ISO9141 (auto-binds Pin 7)
         // Pin-switched *_PS ids pass through unchanged so `SET_CONFIG(J1962_PINS)`
-        // binds CAN1 / muxed K-line via the 4x CD4051 muxes.
+        // binds CAN1 / muxed K-line via the 4x 4051 muxes (FINDINGS F-065).
         assert_eq!((TOPSCAN_PROFILE.wire_proto)(0x8005), 0x8005); // ISO15765_PS
         assert_eq!((TOPSCAN_PROFILE.wire_proto)(0x8004), 0x8004); // CAN_PS
         assert_eq!((TOPSCAN_PROFILE.wire_proto)(0x8002), 0x8002); // ISO9141_PS
@@ -272,8 +275,8 @@ mod tests {
 
     #[test]
     fn post_connect_is_empty() {
-        // A/B-tested on a live vehicle: the vendor post-connect
-        // params aren't needed, and plain J2534-1 IDs auto-bind default pins.
+        // A/B-tested in the car (FINDINGS F-037): the vendor post-connect
+        // params aren't needed, and the TopScan must never get J1962_PINS.
         for proto in [3u32, 4, 5, 6] {
             assert!((TOPSCAN_PROFILE.post_connect)(proto).is_empty(), "proto {proto}");
         }

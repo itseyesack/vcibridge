@@ -60,9 +60,12 @@ fn open_close_lifecycle() {
 fn read_version_buffers() {
     let _g = lock();
     let dev = open_mock();
-    let mut fw = [0 as std::ffi::c_char; 12];
-    let mut api = [0 as std::ffi::c_char; 10];
-    let mut dll = [0 as std::ffi::c_char; 10];
+    assert_eq!(j2534_spec::FIRMWARE_VERSION_MAX, 80);
+    assert_eq!(j2534_spec::DLL_VERSION_MAX, 80);
+    assert_eq!(j2534_spec::API_VERSION_MAX, 80);
+    let mut fw = [0 as std::ffi::c_char; 80];
+    let mut api = [0 as std::ffi::c_char; 80];
+    let mut dll = [0 as std::ffi::c_char; 80];
     let rc = unsafe {
         PassThruReadVersion(dev, fw.as_mut_ptr(), dll.as_mut_ptr(), api.as_mut_ptr())
     };
@@ -71,10 +74,23 @@ fn read_version_buffers() {
     let apiv: Vec<u8> = api.iter().map(|c| *c as u8).collect();
     assert!(fwv.starts_with(b"MOCK"));
     assert!(apiv.starts_with(b"04.04"));
-    let mut fw2 = [0 as std::ffi::c_char; 12];
-    let mut api2 = [0 as std::ffi::c_char; 10];
-    let mut dll2 = [0 as std::ffi::c_char; 10];
-    assert_eq!(unsafe { PassThruReadVersion(9999, fw2.as_mut_ptr(), dll2.as_mut_ptr(), api2.as_mut_ptr()) }, status::ERR_INVALID_DEVICE_ID);
+    let mut fw2 = [0 as std::ffi::c_char; 80];
+    let mut api2 = [0 as std::ffi::c_char; 80];
+    let mut dll2 = [b'X' as std::ffi::c_char; 80];
+    assert_eq!(
+        unsafe { PassThruReadVersion(9999, fw2.as_mut_ptr(), dll2.as_mut_ptr(), api2.as_mut_ptr()) },
+        status::ERR_INVALID_DEVICE_ID
+    );
+    // Error path must not clobber pDLLVersion (audit L-3).
+    assert_eq!(dll2[0], b'X' as std::ffi::c_char);
+
+    // Oversized error string must always NUL-terminate at cap - 1 (audit H-3).
+    engine::set_last_error("E".repeat(120));
+    let mut err_buf = [b'Z' as std::ffi::c_char; 80];
+    assert_eq!(unsafe { PassThruGetLastError(err_buf.as_mut_ptr()) }, status::STATUS_NOERROR);
+    assert_eq!(err_buf[79], 0);
+    assert_eq!(err_buf[78], b'E' as std::ffi::c_char);
+
     let _ = unsafe { PassThruClose(dev) };
 }
 
@@ -345,5 +361,376 @@ fn j2534_2_sw_can_and_can_fd_config_and_ioctls() {
         status::STATUS_NOERROR
     );
     let _ = unsafe { PassThruDisconnect(fd_ch) };
+    let _ = unsafe { PassThruClose(dev) };
+}
+
+#[test]
+fn phase1_cabi_fixes_five_baud_len_prog_volt_baud_pins_and_detach() {
+    let _g = lock();
+    let dev = open_mock();
+
+    // I-038: PassThruSetProgrammingVoltage must validate DeviceID (not treat it as pin).
+    assert_eq!(
+        unsafe { PassThruSetProgrammingVoltage(9999, 6, 12_000) },
+        status::ERR_INVALID_DEVICE_ID
+    );
+
+    // I-039: Rounded CAN baud rate (83_300) is accepted.
+    let mut ls_ch: c_ulong = 0;
+    assert_eq!(
+        unsafe { PassThruConnect(dev, protocol::FT_ISO15765_PS as c_ulong, 0, 83_300, &mut ls_ch) },
+        status::STATUS_NOERROR
+    );
+    let _ = unsafe { PassThruDisconnect(ls_ch) };
+
+    // I-031: FIVE_BAUD_INIT updates outb.NumOfBytes = 2 even when caller supplies an 8-byte buffer.
+    let mut k_ch: c_ulong = 0;
+    assert_eq!(
+        unsafe { PassThruConnect(dev, protocol::ISO9141 as c_ulong, 0, 10_400, &mut k_ch) },
+        status::STATUS_NOERROR
+    );
+    let mut target = [0x33u8; 1];
+    let mut inb = j2534_spec::SBYTE_ARRAY {
+        NumOfBytes: 1,
+        BytePtr: target.as_mut_ptr(),
+    };
+    let mut out_buf = [0xAAu8; 8];
+    let mut outb = j2534_spec::SBYTE_ARRAY {
+        NumOfBytes: out_buf.len() as u32,
+        BytePtr: out_buf.as_mut_ptr(),
+    };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                k_ch,
+                ioctl::FIVE_BAUD_INIT as c_ulong,
+                &mut inb as *mut _ as *mut _,
+                &mut outb as *mut _ as *mut _,
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!(outb.NumOfBytes, 2);
+
+    // I-034 + Phase 2: Under default strict `standard-j2534-2`, non-zero upper
+    // 16 bits on J1962_PINS are rejected with ERR_INVALID_IOCTL_VALUE, while
+    // standard 0x0000_0B00 succeeds.
+    let mut set_p = [SCONFIG {
+        Parameter: j2534_spec::config::J1962_PINS,
+        Value: 0xFFFF_0B00,
+    }];
+    let mut set_l = SCONFIG_LIST { NumOfParams: 1, ConfigPtr: set_p.as_mut_ptr() };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                k_ch,
+                ioctl::SET_CONFIG as c_ulong,
+                &mut set_l as *mut _ as *mut _,
+                std::ptr::null_mut(),
+            )
+        },
+        status::ERR_INVALID_IOCTL_VALUE
+    );
+    // Under `das-partj` (`AcceptAutelClearMask`), legacy 0xFFFF_0B00 is accepted
+    // and normalized to 0x0000_0B00 on GET_CONFIG.
+    engine::set_active_persona(vcibridge::profiles::das_partj());
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                k_ch,
+                ioctl::SET_CONFIG as c_ulong,
+                &mut set_l as *mut _ as *mut _,
+                std::ptr::null_mut(),
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    let mut get_p = [SCONFIG {
+        Parameter: j2534_spec::config::J1962_PINS,
+        Value: 0,
+    }];
+    let mut get_l = SCONFIG_LIST { NumOfParams: 1, ConfigPtr: get_p.as_mut_ptr() };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                k_ch,
+                ioctl::GET_CONFIG as c_ulong,
+                &mut get_l as *mut _ as *mut _,
+                std::ptr::null_mut(),
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!(get_p[0].Value, 0x0000_0B00);
+    engine::reset_active_persona();
+
+    // I-040: Detaching the backend while handles are open reports ERR_DEVICE_NOT_CONNECTED (0x08).
+    engine::uninstall_backend();
+    let mut vbatt: c_ulong = 0;
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                dev,
+                ioctl::READ_VBATT as c_ulong,
+                std::ptr::null_mut(),
+                &mut vbatt as *mut _ as *mut _,
+            )
+        },
+        status::ERR_DEVICE_NOT_CONNECTED
+    );
+    let mut fw = [0 as std::ffi::c_char; 80];
+    let mut dll = [0 as std::ffi::c_char; 80];
+    let mut api = [0 as std::ffi::c_char; 80];
+    assert_eq!(
+        unsafe { PassThruReadVersion(dev, fw.as_mut_ptr(), dll.as_mut_ptr(), api.as_mut_ptr()) },
+        status::ERR_DEVICE_NOT_CONNECTED
+    );
+    assert_eq!(unsafe { PassThruDisconnect(k_ch) }, status::ERR_DEVICE_NOT_CONNECTED);
+    // Closing the valid handle clears detached state; a second close returns ERR_INVALID_DEVICE_ID.
+    assert_eq!(unsafe { PassThruClose(dev) }, status::STATUS_NOERROR);
+    assert_eq!(unsafe { PassThruClose(dev) }, status::ERR_INVALID_DEVICE_ID);
+}
+
+#[test]
+fn persona_enforcement_read_msgs_identity_and_protocol_mask() {
+    let _g = lock();
+    let dev = open_mock();
+    let ch = connect_can(dev);
+
+    // 1. Default `standard-j2534-2`: Timeout=0 -> ERR_BUFFER_EMPTY, Timeout>0 -> ERR_TIMEOUT.
+    let mut rx = [const { PASSTHRU_MSG::new(protocol::ISO15765) }; 1];
+    let mut n: c_ulong = 1;
+    assert_eq!(
+        unsafe { PassThruReadMsgs(ch, rx.as_mut_ptr(), &mut n, 0) },
+        status::ERR_BUFFER_EMPTY
+    );
+    n = 1;
+    assert_eq!(
+        unsafe { PassThruReadMsgs(ch, rx.as_mut_ptr(), &mut n, 30) },
+        status::ERR_TIMEOUT
+    );
+
+    // 2. `das-partj`: Timeout>0 -> ERR_BUFFER_EMPTY (DAS parity).
+    engine::set_active_persona(vcibridge::profiles::das_partj());
+    n = 1;
+    assert_eq!(
+        unsafe { PassThruReadMsgs(ch, rx.as_mut_ptr(), &mut n, 30) },
+        status::ERR_BUFFER_EMPTY
+    );
+
+    // 3. `openport-2.0`: ReadVersion uses persona identity override.
+    engine::set_active_persona(vcibridge::profiles::openport_2_0());
+    let mut fw = [0 as std::ffi::c_char; 80];
+    let mut dll = [0 as std::ffi::c_char; 80];
+    let mut api = [0 as std::ffi::c_char; 80];
+    assert_eq!(
+        unsafe { PassThruReadVersion(dev, fw.as_mut_ptr(), dll.as_mut_ptr(), api.as_mut_ptr()) },
+        status::STATUS_NOERROR
+    );
+    let cstr = |b: &[std::ffi::c_char]| -> String {
+        let bytes: Vec<u8> = b.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8(bytes).unwrap()
+    };
+    assert_eq!(cstr(&fw), "1.17.4877");
+    assert_eq!(cstr(&dll), "1.02.4877");
+    assert_eq!(cstr(&api), "04.04");
+
+    // 4. Protocol mask restricts Connect without fabricating unsupported protocols.
+    // Disconnect the ISO15765 channel first so raw CAN does not collide on the single CAN bus.
+    assert_eq!(unsafe { PassThruDisconnect(ch) }, status::STATUS_NOERROR);
+    let mut masked = vcibridge::profiles::standard_j2534_2();
+    masked.protocol_mask = Some(vec![protocol::CAN]);
+    engine::set_active_persona(masked);
+    let mut blocked_ch: c_ulong = 0;
+    assert_eq!(
+        unsafe { PassThruConnect(dev, protocol::ISO9141 as c_ulong, 0, 10_400, &mut blocked_ch) },
+        status::ERR_INVALID_PROTOCOL_ID
+    );
+    let mut ok_ch: c_ulong = 0;
+    assert_eq!(
+        unsafe { PassThruConnect(dev, protocol::CAN as c_ulong, 0, 500_000, &mut ok_ch) },
+        status::STATUS_NOERROR
+    );
+
+    let _ = unsafe { PassThruDisconnect(ok_ch) };
+    let _ = unsafe { PassThruClose(dev) };
+    engine::reset_active_persona();
+}
+
+#[test]
+fn j2534_2_get_device_and_protocol_info_reflect_live_capabilities() {
+    let _g = lock();
+    let dev = open_mock();
+    let can_ch = connect_can(dev);
+
+    let mut dparams = [
+        j2534_spec::SPARAM { Parameter: j2534_spec::device_info::ISO15765_MAX_CHANNELS, Value: 0, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: j2534_spec::device_info::FD_CAN_PS_MAX_CHANNELS, Value: 0, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: j2534_spec::device_info::J1962_PIN_MUX_MASK, Value: 0, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: j2534_spec::device_info::PROG_VOLTAGE_J1962, Value: 99, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: 0xDEAD, Value: 99, Supported: 99 },
+    ];
+    let mut dlist = j2534_spec::SPARAM_LIST {
+        NumOfParams: dparams.len() as u32,
+        ParamPtr: dparams.as_mut_ptr(),
+    };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                dev,
+                ioctl::GET_DEVICE_INFO as c_ulong,
+                std::ptr::null_mut(),
+                &mut dlist as *mut _ as *mut _,
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!(
+        (dparams[0].Value, dparams[0].Supported),
+        (engine::SAME_BUS_MAX_LOGICAL_CHANNELS, 1)
+    );
+    assert_eq!(
+        (dparams[1].Value, dparams[1].Supported),
+        (engine::SAME_BUS_MAX_LOGICAL_CHANNELS, 1)
+    );
+    assert_eq!((dparams[2].Value, dparams[2].Supported), (0x7FE7_7FE7, 1));
+    assert_eq!((dparams[3].Value, dparams[3].Supported), (0, 1));
+    assert_eq!((dparams[4].Value, dparams[4].Supported), (0, 0));
+
+    // When a persona masks out FD_CAN_PS, GET_DEVICE_INFO reflects 0 immediately.
+    let mut no_fd = vcibridge::profiles::standard_j2534_2();
+    no_fd.protocol_mask = Some(vec![protocol::ISO15765, protocol::CAN]);
+    engine::set_active_persona(no_fd);
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                dev,
+                ioctl::GET_DEVICE_INFO as c_ulong,
+                std::ptr::null_mut(),
+                &mut dlist as *mut _ as *mut _,
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!((dparams[1].Value, dparams[1].Supported), (0, 1));
+    engine::reset_active_persona();
+
+    let mut pparams = [
+        j2534_spec::SPARAM { Parameter: j2534_spec::protocol_info::MAX_FLOW_CONTROL_FILTERS, Value: 0, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: j2534_spec::protocol_info::MAX_MSG_LENGTH, Value: 0, Supported: 0 },
+    ];
+    let mut plist = j2534_spec::SPARAM_LIST {
+        NumOfParams: pparams.len() as u32,
+        ParamPtr: pparams.as_mut_ptr(),
+    };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                can_ch,
+                ioctl::GET_PROTOCOL_INFO as c_ulong,
+                std::ptr::null_mut(),
+                &mut plist as *mut _ as *mut _,
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!((pparams[0].Value, pparams[0].Supported), (16, 1));
+    assert_eq!((pparams[1].Value, pparams[1].Supported), (4128, 1));
+
+    // Pre-Connect style query: (DeviceID, GET_PROTOCOL_INFO, &ProtocolID, &SPARAM_LIST)
+    // must inspect the requested protocol even when ChannelID == DeviceID is open on ISO15765.
+    let mut k_proto: c_ulong = protocol::ISO9141 as c_ulong;
+    let mut kparams = [
+        j2534_spec::SPARAM { Parameter: j2534_spec::protocol_info::MIN_MSG_LENGTH, Value: 0, Supported: 0 },
+        j2534_spec::SPARAM { Parameter: j2534_spec::protocol_info::MAX_FLOW_CONTROL_FILTERS, Value: 99, Supported: 0 },
+    ];
+    let mut klist = j2534_spec::SPARAM_LIST {
+        NumOfParams: kparams.len() as u32,
+        ParamPtr: kparams.as_mut_ptr(),
+    };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                dev,
+                ioctl::GET_PROTOCOL_INFO as c_ulong,
+                &mut k_proto as *mut _ as *mut _,
+                &mut klist as *mut _ as *mut _,
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!((kparams[0].Value, kparams[0].Supported), (1, 1));
+    assert_eq!((kparams[1].Value, kparams[1].Supported), (0, 1));
+
+    let _ = unsafe { PassThruDisconnect(can_ch) };
+    let _ = unsafe { PassThruClose(dev) };
+}
+
+#[test]
+fn engine_pin_override_applies_on_connect_and_live_update() {
+    let _g = lock();
+    let dev = open_mock();
+
+    engine::set_pin_override(Some(0x0B00));
+    let mut ch: c_ulong = 0;
+    assert_eq!(
+        unsafe { PassThruConnect(dev, protocol::ISO14230 as c_ulong, 0, 10_400, &mut ch) },
+        status::STATUS_NOERROR
+    );
+
+    let read_pins = |channel: c_ulong| -> u32 {
+        let mut p = [SCONFIG { Parameter: j2534_spec::config::J1962_PINS, Value: 0 }];
+        let mut l = SCONFIG_LIST { NumOfParams: 1, ConfigPtr: p.as_mut_ptr() };
+        assert_eq!(
+            unsafe {
+                PassThruIoctl(
+                    channel,
+                    ioctl::GET_CONFIG as c_ulong,
+                    &mut l as *mut _ as *mut _,
+                    std::ptr::null_mut(),
+                )
+            },
+            status::STATUS_NOERROR
+        );
+        p[0].Value
+    };
+    assert_eq!(read_pins(ch), 0x0B00);
+
+    // Live override change updates the already-open channel immediately.
+    engine::set_pin_override(Some(0x0D00));
+    assert_eq!(read_pins(ch), 0x0D00);
+
+    // While locked, application SET_CONFIG(J1962_PINS) is overridden.
+    let mut set_p = [SCONFIG { Parameter: j2534_spec::config::J1962_PINS, Value: 0x0700 }];
+    let mut set_l = SCONFIG_LIST { NumOfParams: 1, ConfigPtr: set_p.as_mut_ptr() };
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                ch,
+                ioctl::SET_CONFIG as c_ulong,
+                &mut set_l as *mut _ as *mut _,
+                std::ptr::null_mut(),
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!(read_pins(ch), 0x0D00);
+
+    // Clearing override returns control to the application.
+    engine::set_pin_override(None);
+    assert_eq!(
+        unsafe {
+            PassThruIoctl(
+                ch,
+                ioctl::SET_CONFIG as c_ulong,
+                &mut set_l as *mut _ as *mut _,
+                std::ptr::null_mut(),
+            )
+        },
+        status::STATUS_NOERROR
+    );
+    assert_eq!(read_pins(ch), 0x0700);
+
+    let _ = unsafe { PassThruDisconnect(ch) };
     let _ = unsafe { PassThruClose(dev) };
 }

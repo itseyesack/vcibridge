@@ -35,6 +35,19 @@ pub struct SCONFIG_LIST {
 }
 
 #[repr(C)]
+pub struct SPARAM {
+    pub Parameter: u32,
+    pub Value: u32,
+    pub Supported: u32,
+}
+
+#[repr(C)]
+pub struct SPARAM_LIST {
+    pub NumOfParams: u32,
+    pub ParamPtr: *mut SPARAM,
+}
+
+#[repr(C)]
 pub struct SBYTE_ARRAY {
     pub NumOfBytes: u32,
     pub BytePtr: *mut u8,
@@ -385,6 +398,23 @@ pub unsafe extern "C" fn PassThruIoctl(
         };
         let input = match in_shape {
             Shape::None => Param::None,
+            Shape::ParamList => {
+                let ptr = if !pOutput.is_null() { pOutput } else { pInput };
+                if ptr.is_null() {
+                    return Err(status::ERR_NULL_PARAMETER);
+                }
+                let l = &*(ptr as *const SPARAM_LIST);
+                if l.ParamPtr.is_null() && l.NumOfParams > 0 {
+                    return Err(status::ERR_NULL_PARAMETER);
+                }
+                let items = (0..l.NumOfParams as usize)
+                    .map(|i| {
+                        let p = &*l.ParamPtr.add(i);
+                        (p.Parameter, p.Value, p.Supported)
+                    })
+                    .collect();
+                Param::ParamList(items)
+            }
             _ if pInput.is_null() => return Err(status::ERR_NULL_PARAMETER),
             Shape::ConfigList => {
                 let l = &*(pInput as *const SCONFIG_LIST);
@@ -409,7 +439,7 @@ pub unsafe extern "C" fn PassThruIoctl(
             Shape::Msg => Param::Msg(msg_in(pInput as *const PASSTHRU_MSG)),
             Shape::U32 => Param::U32(*(pInput as *const c_ulong) as u32),
         };
-        if !matches!(out_shape, Shape::None | Shape::ConfigList) && pOutput.is_null() {
+        if !matches!(out_shape, Shape::None | Shape::ConfigList | Shape::ParamList) && pOutput.is_null() {
             return Err(status::ERR_NULL_PARAMETER);
         }
         let out = session()?.ioctl(ChannelID as u32, id, &input)?;
@@ -419,6 +449,15 @@ pub unsafe extern "C" fn PassThruIoctl(
                 let l = &*(pInput as *const SCONFIG_LIST);
                 for (i, (_, v)) in values.iter().enumerate().take(l.NumOfParams as usize) {
                     (*l.ConfigPtr.add(i)).Value = *v;
+                }
+            }
+            (Shape::ParamList, Param::ParamList(values)) => {
+                let ptr = if !pOutput.is_null() { pOutput } else { pInput };
+                let l = &*(ptr as *const SPARAM_LIST);
+                for (i, (_, v, s)) in values.iter().enumerate().take(l.NumOfParams as usize) {
+                    let dst = &mut *l.ParamPtr.add(i);
+                    dst.Value = *v;
+                    dst.Supported = *s;
                 }
             }
             (Shape::U32, Param::U32(v)) => *(pOutput as *mut c_ulong) = v as c_ulong,

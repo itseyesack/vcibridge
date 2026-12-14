@@ -7,7 +7,7 @@
 //! resynchronise past. It keeps the framing in `docs/WIRE_PROTOCOL.md` honest
 //! without shipping captures.
 
-use vcibridge::backend::ap200::{
+use vcibridge::backend::j2534_rpc::{
     cmd, crc32c_ap200, kind, Decoder, WireSpec, DEVICE_CHANNEL,
 };
 
@@ -110,7 +110,7 @@ fn decoder_roundtrips_whole_session_and_resyncs_past_corruption() {
     assert_eq!(open.channel_id, DEVICE_CHANNEL);
     assert_eq!(
         open.payload,
-        vcibridge::backend::ap200::OPEN_HANDSHAKE_TX.to_vec()
+        vcibridge::backend::j2534_rpc::OPEN_HANDSHAKE_TX.to_vec()
     );
 
     let connect = &decoded[4];

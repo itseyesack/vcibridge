@@ -22,6 +22,12 @@ object PassThru {
     const val KEY_DEVICE_NAME = "deviceName"
     const val KEY_FIRMWARE = "firmware"
     const val KEY_ACTIVE_CLIENT = "activeClient"
+    /** Optional live J2534 protocol IDs (`IntArray`) supported by the currently connected adapter. */
+    const val KEY_PROTOCOLS = "protocols"
+    /** Optional connected adapter kind/profile ID (e.g. `ap200`, `ap2500`, `topscan`). */
+    const val KEY_ADAPTER_PROFILE = "adapterProfile"
+    /** Optional active presentation persona ID (e.g. `standard-j2534-2`). */
+    const val KEY_ACTIVE_PERSONA = "activePersona"
 
     // openSession(client, ...)
     const val KEY_CLIENT_NAME = "clientName"

@@ -61,10 +61,10 @@ fn pin_click(p: u32) -> Option<&'static str> {
 const PIN_PRESETS: [(&str, &str, &str); 8] = [
     ("0x060E", "CAN High/Low", "6+14"),
     ("0x070F", "OBD-II K+L", "7+15"),
-    ("0x0700", "Engine CDI", "Pin 7"),
-    ("0x0B00", "Sprinter ESP", "Pin 11"),
+    ("0x0700", "K-Line", "Pin 7"),
+    ("0x0B00", "ESP / ABS", "Pin 11"),
     ("0x0C00", "Airbag / SRS", "Pin 12"),
-    ("0x0D00", "Shifter EWM", "Pin 13"),
+    ("0x0D00", "Shifter / EWM", "Pin 13"),
     ("0x0100", "Aux K-Line", "Pin 1"),
     ("0x0900", "Aux K-Line", "Pin 9"),
 ];
@@ -73,8 +73,8 @@ pub const MENU_PIN_PRESETS: [(&str, &str); 9] = [
     ("auto", "Follow the application"),
     ("0x060E", "CAN 6+14"),
     ("0x070F", "OBD K+L 7+15"),
-    ("0x0700", "Engine CDI pin 7"),
-    ("0x0B00", "Sprinter ESP pin 11"),
+    ("0x0700", "K-Line pin 7"),
+    ("0x0B00", "ESP/ABS pin 11"),
     ("0x0C00", "Airbag pin 12"),
     ("0x0D00", "Shifter EWM pin 13"),
     ("0x0100", "Aux K pin 1"),
@@ -758,7 +758,7 @@ fn bench_page(ui: &mut Ui, api: &Api, st: &Value, busy: bool, tab: &mut Tab) {
                         theme::badge(ui, "Running", BLUE_TEXT);
                     });
                     ui.add(
-                        egui::Label::new(RichText::new("Simulated W211 & Sprinter ECUs · no hardware needed.").size(11.0).color(MUTED))
+                        egui::Label::new(RichText::new("Simulated OBD-II & UDS ECU · no hardware needed.").size(11.0).color(MUTED))
                             .wrap(),
                     );
                 });
@@ -816,7 +816,7 @@ fn add_page(ui: &mut Ui, api: &Api, st: &Value, busy: bool) {
         ui.label(RichText::new("No vehicle plugged in?").size(13.0).strong().color(TEXT));
         ui.add(
             egui::Label::new(
-                RichText::new("The bench simulator answers like a W211 and a Sprinter for testing J2534 applications.")
+                RichText::new("The bench simulator emulates an OBD-II / UDS ECU for testing J2534 applications without hardware.")
                     .size(11.0)
                     .color(MUTED),
             )
@@ -936,11 +936,11 @@ fn live_section(ui: &mut Ui, api: &Api, st: &Value, busy: bool, tab: &mut Tab) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                 ui.label(RichText::new("PROBE").size(10.0).strong().color(MUTED));
-                if theme::small(ui, "W211 CAN (07E0)", !busy).clicked() {
-                    api.post("/api/quick-test?target=w211_can", Some("Probing W211 CAN…"));
+                if theme::small(ui, "CAN OBD (07E0)", !busy).clicked() {
+                    api.post("/api/quick-test?target=w211_can", Some("Probing CAN OBD…"));
                 }
-                if mux && theme::small(ui, "Sprinter ESP (pin 11)", !busy).clicked() {
-                    api.post("/api/quick-test?target=sprinter_esp", Some("Probing Sprinter ESP…"));
+                if mux && theme::small(ui, "K-Line (pin 11)", !busy).clicked() {
+                    api.post("/api/quick-test?target=sprinter_esp", Some("Probing K-Line pin 11…"));
                 }
             });
         });
@@ -1245,7 +1245,7 @@ pub fn log_tab(ui: &mut Ui, api: &Api, st: &Value, vs: &mut ViewState) {
                 ui.add_space(2.0);
                 ui.label(RichText::new("No J2534 traffic yet").size(13.0).strong().color(TEXT));
                 ui.add_space(2.0);
-                ui.label(RichText::new("Frames appear here when DAS, Xentry or a probe connects.").size(11.0).color(MUTED));
+                ui.label(RichText::new("Frames appear here when a J2534 app (DAS, FORScan, probe) connects.").size(11.0).color(MUTED));
                 ui.add_space(8.0);
             });
         });
@@ -1347,7 +1347,7 @@ mod tests {
             "active_kind": "ap200",
             "active_label": "AP200",
             "pin_mux": pin_mux,
-            "last_adapter": "aa-bb-cc-11-22-33",
+            "last_adapter": "02-00-00-00-00-01",
             "port": "/dev/cu.Bluetooth-Incoming-Port",
             "ports": ["", "/dev/cu.Bluetooth-Incoming-Port", "/dev/cu.usbserial-1420"],
             "ap200_present": true,
@@ -1355,9 +1355,9 @@ mod tests {
                 {
                     "kind": "ap200",
                     "label": "AP200",
-                    "name": "MaxiAP200-AABBCC",
-                    "mac": "aa-bb-cc-11-22-33",
-                    "port": "rfcomm://aa-bb-cc-11-22-33",
+                    "name": "MaxiAP200-000001",
+                    "mac": "02-00-00-00-00-01",
+                    "port": "rfcomm://02-00-00-00-00-01",
                     "fw": "V2.06",
                     "serial": "DF987654321",
                     "caps": "J1850VPW, J1850PWM, ISO9141, ISO9141_PS, ISO14230, ISO14230_PS, CAN, CAN_PS, ISO15765, ISO15765_PS, SW_CAN_PS, FT_CAN_PS",
@@ -1368,9 +1368,9 @@ mod tests {
                 {
                     "kind": "topscan",
                     "label": "TopScan",
-                    "name": "JV11DEMO00000001",
-                    "mac": "aa-bb-cc-44-55-66",
-                    "port": "rfcomm://aa-bb-cc-44-55-66",
+                    "name": "JV11000000000001",
+                    "mac": "02-00-00-00-00-02",
+                    "port": "rfcomm://02-00-00-00-00-02",
                     "fw": "V1.63",
                     "serial": "UNKNOWN",
                     "caps": "J1850VPW, J1850PWM, ISO9141, ISO14230 (KWP2000), CAN, ISO15765 (ISO-TP)",
@@ -1418,13 +1418,13 @@ mod tests {
                 "rpc_trace": { "value": false, "overridden_by": "--rpc-trace" },
                 "listen_all": { "value": false, "overridden_by": null }
             },
-            "last_adapter": "AA:BB:CC:11:22:33",
+            "last_adapter": "02:00:00:00:00:01",
             "adapters": [
                 {
-                    "mac": "aa-bb-cc-11-22-33",
+                    "mac": "02-00-00-00-00-01",
                     "kind": "ap200",
                     "label": "AP200",
-                    "name": "MaxiAP200-AABBCC",
+                    "name": "MaxiAP200-000001",
                     "connected": true,
                     "options": {
                         "auto_connect": { "value": true },
@@ -1432,10 +1432,10 @@ mod tests {
                     }
                 },
                 {
-                    "mac": "aa-bb-cc-44-55-66",
+                    "mac": "02-00-00-00-00-02",
                     "kind": "topscan",
                     "label": "TopScan",
-                    "name": "JV11DEMO00000001",
+                    "name": "JV11000000000001",
                     "connected": false,
                     "options": {
                         "auto_connect": { "value": true }
@@ -1561,8 +1561,8 @@ mod tests {
         let cases = [
             ("list_disconnected", Tab::Adapters, None, sample_status("disconnected", false), true),
             ("list_manager_down", Tab::Adapters, None, sample_status("disconnected", false), false),
-            ("topscan_disconnected", Tab::Adapters, Some(Page::Adapter("AA:BB:CC:44:55:66".into())), sample_status("disconnected", false), true),
-            ("ap200_connected", Tab::Adapters, Some(Page::Adapter("AA:BB:CC:11:22:33".into())), sample_status("hardware", true), true),
+            ("topscan_disconnected", Tab::Adapters, Some(Page::Adapter("02:00:00:00:00:02".into())), sample_status("disconnected", false), true),
+            ("ap200_connected", Tab::Adapters, Some(Page::Adapter("02:00:00:00:00:01".into())), sample_status("hardware", true), true),
             ("bench_sim", Tab::Adapters, Some(Page::Bench), sample_status("mock", true), true),
             ("add_page", Tab::Adapters, Some(Page::Add), sample_status("disconnected", false), true),
             ("pins_tab", Tab::Pins, None, sample_status("mock", true), true),

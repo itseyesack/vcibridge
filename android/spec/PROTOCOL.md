@@ -35,7 +35,9 @@ manifest already does.
 `IPassThruService.aidl`:
 
 - `Bundle getInfo()`: `specVersion`, `implementer`, `deviceConnected`,
-  `deviceName`, `firmware`, `activeClient`.
+  `deviceName`, `firmware`, `activeClient`, plus optional live keys when
+  connected: `protocols` (`IntArray` of J2534 protocol IDs), `adapterProfile`,
+  `activePersona`.
 - `ParcelFileDescriptor openSession(in Bundle client, out Bundle result)`.
   `client` carries `clientName` (for display). On success it returns one end
   of a stream socketpair, with `status` set to 0. On failure it returns null,
@@ -87,7 +89,8 @@ Value encodings:
   ExtraDataIndex, then data as `u32` length (at most 4128) and bytes.
 - **param** (ioctl): `u8` kind, then: 0 none; 1 config list (`u32 n`, then
   `n` pairs of `u32` parameter and `u32` value); 2 bytes (`u32 n`, `n`
-  bytes); 3 msg; 4 `u32`.
+  bytes); 3 msg; 4 `u32`; 5 param list (`u32 n`, then `n` triples of `u32`
+  parameter, `u32` value, `u32` supported).
 
 | Code | Function | Request body | Reply after status |
 |---|---|---|---|
@@ -126,6 +129,7 @@ shapes it knows, and returns `ERR_INVALID_IOCTL_ID` locally for others:
 | CLEAR_* (0x07–0x0B) | none | none |
 | ADD_TO / DELETE_FROM_FUNCT_MSG_LOOKUP_TABLE (0x0C, 0x0D) | bytes | none |
 | SW_CAN_HS (0x8000), SW_CAN_NS (0x8001) | none | none |
+| GET_DEVICE_INFO (0x800C), GET_PROTOCOL_INFO (0x800D) | param list | param list (values + supported flags filled in) |
 
 **Safety.** Implementers enforce their own safety rules, such as refusing
 adapter firmware commands, whatever a client sends.

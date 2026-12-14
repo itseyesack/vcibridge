@@ -1,6 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, unused_unsafe)]
 
-//! J2534-1 C ABI surface for the Autel AP200 pass-thru driver.
+//! J2534-1 / J2534-2 C ABI surface for the VCI Bridge pass-thru driver.
 //!
 //! Every export is `extern "system"` (stdcall on 32-bit Windows, the C
 //! calling convention elsewhere), never panics across the boundary, and
@@ -13,7 +13,7 @@
 //! Autel's own Windows driver and several diagnostic applications call them.
 
 use j2534_spec::{
-    config, ioctl, status, PASSTHRU_MSG, SBYTE_ARRAY, SCONFIG, SCONFIG_LIST,
+    config, ioctl, status, PASSTHRU_MSG, SBYTE_ARRAY, SCONFIG, SCONFIG_LIST, SPARAM, SPARAM_LIST,
 };
 use std::ffi::c_char;
 use std::os::raw::c_ulong;
@@ -22,9 +22,11 @@ use std::time::Duration;
 
 pub mod backend;
 pub mod engine;
-pub mod suite;
-#[cfg(unix)]
+pub mod json;
+pub mod profiles;
+mod remote_session;
 pub mod session;
+pub mod suite;
 #[cfg(target_os = "android")]
 mod android;
 
@@ -86,6 +88,14 @@ fn hex_bytes(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
 }
 
+fn format_config_pairs(pairs: &[(u32, u32)]) -> String {
+    pairs
+        .iter()
+        .map(|(p, v)| format!("{p:#x}={v:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Like `guard!` but logs entry/exit with the call name so a call that enters
 /// and never exits shows up as a hang in the trace file.
 macro_rules! guard_t {
@@ -145,6 +155,15 @@ pub unsafe extern "system" fn PassThruOpen(
             return status::ERR_NULL_PARAMETER;
         }
         let name = unsafe { cstr(pDeviceName) };
+        if let Some(res) = remote_session::try_open(name) {
+            return match res {
+                Ok(id) => {
+                    unsafe { *pDeviceID = id as c_ulong };
+                    status::STATUS_NOERROR
+                }
+                Err(rc) => rc,
+            };
+        }
         let rc = engine::open(name);
         if rc == status::STATUS_NOERROR {
             unsafe { *pDeviceID = 1 };
@@ -157,7 +176,15 @@ pub unsafe extern "system" fn PassThruOpen(
 /// FFI contract as per J2534-1.
 #[no_mangle]
 pub unsafe extern "system" fn PassThruClose(DeviceID: c_ulong) -> i32 {
-    guard_t!("Close", engine::close(DeviceID as u32), format_args!("dev={DeviceID}"))
+    guard_t!(
+        "Close",
+        if let Some(rc) = remote_session::close(DeviceID as u32) {
+            rc
+        } else {
+            engine::close(DeviceID as u32)
+        },
+        format_args!("dev={DeviceID}")
+    )
 }
 
 /// # Safety
@@ -174,40 +201,66 @@ pub unsafe extern "system" fn PassThruReadVersion(
         if pFirmwareVersion.is_null() || pDLLVersion.is_null() || pAPIVersion.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
-        let fw = unsafe {
-            std::slice::from_raw_parts_mut(
-                pFirmwareVersion as *mut u8,
-                j2534_spec::FIRMWARE_VERSION_MAX,
-            )
-        };
-        let dll = unsafe {
-            std::slice::from_raw_parts_mut(pDLLVersion as *mut u8, j2534_spec::DLL_VERSION_MAX)
-        };
-        let api = unsafe {
-            std::slice::from_raw_parts_mut(
-                pAPIVersion as *mut u8,
-                j2534_spec::API_VERSION_MAX,
-            )
-        };
-        let rc = engine::read_version(DeviceID as u32, api, fw);
-        copy_cstr(dll, concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes());
-        rc
+        if let Some(sess) = remote_session::active() {
+            return match sess.read_version(DeviceID as u32) {
+                Ok((fw, dll, api)) => {
+                    unsafe {
+                        write_cstr(pFirmwareVersion, j2534_spec::FIRMWARE_VERSION_MAX, &fw);
+                        write_cstr(pDLLVersion, j2534_spec::DLL_VERSION_MAX, &dll);
+                        write_cstr(pAPIVersion, j2534_spec::API_VERSION_MAX, &api);
+                    }
+                    status::STATUS_NOERROR
+                }
+                Err(rc) => rc,
+            };
+        }
+        match engine::read_version_strings(DeviceID as u32) {
+            Ok((api_str, fw_str)) => {
+                let dll_str = engine::active_persona()
+                    .identity_override
+                    .and_then(|o| o.dll_version)
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                unsafe {
+                    write_cstr(pFirmwareVersion, j2534_spec::FIRMWARE_VERSION_MAX, &fw_str);
+                    write_cstr(pDLLVersion, j2534_spec::DLL_VERSION_MAX, &dll_str);
+                    write_cstr(pAPIVersion, j2534_spec::API_VERSION_MAX, &api_str);
+                }
+                status::STATUS_NOERROR
+            }
+            Err(rc) => rc,
+        }
     })
 }
 
-fn copy_cstr(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    dst[..n].copy_from_slice(&src[..n]);
-    if dst.len() > n {
-        dst[n] = 0;
+/// Write a NUL-terminated string into a C output buffer without constructing
+/// an oversized `&mut [u8]` slice (avoids UB for legacy callers with smaller
+/// buffers and guarantees trailing NUL even when `src.len() >= cap`, audit H-3).
+unsafe fn write_cstr(dst: *mut c_char, cap: usize, src: &str) {
+    if dst.is_null() || cap == 0 {
+        return;
     }
+    let bytes = src.as_bytes();
+    let n = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(cap - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, n);
+    *(dst as *mut u8).add(n) = 0;
 }
 
 /// # Safety
 /// FFI contract as per J2534-1.
 #[no_mangle]
 pub unsafe extern "system" fn PassThruTerm() -> i32 {
-    guard_t!("Term", engine::term(), format_args!(""))
+    guard_t!(
+        "Term",
+        {
+            remote_session::clear();
+            engine::term()
+        },
+        format_args!("")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +281,20 @@ pub unsafe extern "system" fn PassThruConnect(
         if pChannelID.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
+        if let Some(sess) = remote_session::active() {
+            return match sess.connect(
+                DeviceID as u32,
+                ProtocolID as u32,
+                Flags as u32,
+                BaudRate as u32,
+            ) {
+                Ok(ch) => {
+                    unsafe { *pChannelID = ch as c_ulong };
+                    status::STATUS_NOERROR
+                }
+                Err(rc) => rc,
+            };
+        }
         let (rc, ch) = engine::connect(
             DeviceID as u32,
             ProtocolID as u32,
@@ -245,7 +312,15 @@ pub unsafe extern "system" fn PassThruConnect(
 /// FFI contract as per J2534-1.
 #[no_mangle]
 pub unsafe extern "system" fn PassThruDisconnect(ChannelID: c_ulong) -> i32 {
-    guard_t!("Disconnect", engine::disconnect(ChannelID as u32), format_args!("ch={ChannelID}"))
+    guard_t!(
+        "Disconnect",
+        if let Some(sess) = remote_session::active() {
+            sess.disconnect(ChannelID as u32).err().unwrap_or(status::STATUS_NOERROR)
+        } else {
+            engine::disconnect(ChannelID as u32)
+        },
+        format_args!("ch={ChannelID}")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -269,26 +344,36 @@ pub unsafe extern "system" fn PassThruStartMsgFilter(
         if pMsgFilterID.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
-        // The spec passes filter ids as pointers to dwords; the byte view of
-        // a dword is what the engine compares, big-endian-canonicalised here.
-        let (mask, code, extra, nbytes) = match unsafe { decode_filter(MaskPtr, CodePtr, ExtraDataPtr) } {
+        let (proto, mask, code, extra, tx_flags) = match unsafe { decode_filter(MaskPtr, CodePtr, ExtraDataPtr) } {
             Some(v) => v,
             None => return status::ERR_NULL_PARAMETER,
         };
         tlog!(
-            "StartMsgFilter PAYLOAD ch={ChannelID} mask={} code={} extra={}",
+            "StartMsgFilter PAYLOAD ch={ChannelID} tx_flags={tx_flags:#x} mask={} code={} extra={}",
             hex_bytes(&mask),
             hex_bytes(&code),
             hex_bytes(&extra)
         );
-        let (rc, id) = engine::start_msg_filter(
+        if let Some(sess) = remote_session::active() {
+            let m = remote_session::make_filter_wire_msg(proto, &mask, tx_flags);
+            let p = remote_session::make_filter_wire_msg(proto, &code, tx_flags);
+            let fc = (!extra.is_empty()).then(|| remote_session::make_filter_wire_msg(proto, &extra, tx_flags));
+            return match sess.start_filter(ChannelID as u32, FilterType as u32, &m, &p, fc.as_ref()) {
+                Ok(id) => {
+                    unsafe { *pMsgFilterID = id as c_ulong };
+                    status::STATUS_NOERROR
+                }
+                Err(rc) => rc,
+            };
+        }
+        let (rc, id) = engine::start_msg_filter_with_flags(
             ChannelID as u32,
             FilterType as u32,
             &mask,
             &code,
             &extra,
+            tx_flags,
         );
-        let _ = nbytes;
         if rc == status::STATUS_NOERROR {
             unsafe { *pMsgFilterID = id as c_ulong };
         }
@@ -303,39 +388,49 @@ pub unsafe extern "system" fn PassThruStopMsgFilter(
     ChannelID: c_ulong,
     FilterID: c_ulong,
 ) -> i32 {
-    guard_t!("StopMsgFilter", engine::stop_msg_filter(ChannelID as u32, FilterID as u32), format_args!("ch={ChannelID} f={FilterID}"))
+    guard_t!(
+        "StopMsgFilter",
+        if let Some(sess) = remote_session::active() {
+            sess.stop_filter(ChannelID as u32, FilterID as u32)
+                .err()
+                .unwrap_or(status::STATUS_NOERROR)
+        } else {
+            engine::stop_msg_filter(ChannelID as u32, FilterID as u32)
+        },
+        format_args!("ch={ChannelID} f={FilterID}")
+    )
 }
 
-/// Filters arrive as dwords in host order; normalise to big-endian bytes so/// the engine's byte-wise CAN-id comparison works for 11- and 29-bit ids.
+/// Filters arrive as PASSTHRU_MSG pointers (or compact big-endian CAN ID
+/// dwords in unit tests); extract both payload bytes and `TxFlags`.
 /// # Safety
 /// pointers as documented on PassThruStartMsgFilter.
-unsafe fn decode_one_filter_arg(ptr: *mut c_ulong) -> Vec<u8> {
+unsafe fn decode_one_filter_arg(ptr: *mut c_ulong) -> (u32, Vec<u8>, u32) {
     if ptr.is_null() {
-        return Vec::new();
+        return (0, Vec::new(), 0);
     }
     unsafe {
         // In SAE J2534-1 04.04, pMaskMsg / pPatternMsg / pFlowControlMsg are
-        // pointers to PASSTHRU_MSG structs. Check if the header fields match a
-        // valid PASSTHRU_MSG (ProtocolID 1..=0x8012 and DataSize 1..=12); if so,
-        // read `Data[..DataSize]`. Otherwise fall back to reading a single 32-bit
-        // big-endian CAN ID dword (used by compact unit tests).
-        let hdr = std::slice::from_raw_parts(ptr as *const u32, 6);
-        let proto = hdr[0];
-        let rx_st = hdr[1];
-        let tx_fl = hdr[2];
-        let dsize = hdr[4] as usize;
-        let extra = hdr[5] as usize;
+        // pointers to PASSTHRU_MSG structs (align 4, NOT necessarily 8 on LP64).
+        // Read the first 6 u32 header fields unaligned so 4-byte-aligned
+        // PASSTHRU_MSG pointers never trigger misaligned c_ulong dereferences.
+        let base = ptr as *const u32;
+        let proto = std::ptr::read_unaligned(base);
+        let rx_st = std::ptr::read_unaligned(base.add(1));
+        let tx_fl = std::ptr::read_unaligned(base.add(2));
+        let dsize = std::ptr::read_unaligned(base.add(4)) as usize;
+        let extra = std::ptr::read_unaligned(base.add(5)) as usize;
         if ((1..=0x8012).contains(&proto) || (0x1_000C..=0x1_000D).contains(&proto))
             && (1..=68).contains(&dsize)
             && rx_st <= 0x1000
             && tx_fl <= 0x0100_0000
             && extra <= 68
         {
-            let msg = &*(ptr as *const PASSTHRU_MSG);
-            msg.payload().to_vec()
+            let data_ptr = (ptr as *const u8).add(24);
+            let data = std::slice::from_raw_parts(data_ptr, dsize).to_vec();
+            (proto, data, tx_fl)
         } else {
-            let m = *ptr as u32;
-            m.to_be_bytes().to_vec()
+            (0, proto.to_be_bytes().to_vec(), 0)
         }
     }
 }
@@ -344,16 +439,22 @@ unsafe fn decode_filter(
     mask: *mut c_ulong,
     code: *mut c_ulong,
     extra: *mut c_ulong,
-) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize)> {
+) -> Option<(u32, Vec<u8>, Vec<u8>, Vec<u8>, u32)> {
     if mask.is_null() || code.is_null() {
         return None;
     }
     unsafe {
-        let mask_b = decode_one_filter_arg(mask);
-        let code_b = decode_one_filter_arg(code);
-        let extra_b = decode_one_filter_arg(extra);
-        let len = mask_b.len();
-        Some((mask_b, code_b, extra_b, len))
+        let (mask_p, mask_b, mask_fl) = decode_one_filter_arg(mask);
+        let (code_p, code_b, code_fl) = decode_one_filter_arg(code);
+        let (extra_p, extra_b, extra_fl) = decode_one_filter_arg(extra);
+        let proto = if mask_p != 0 {
+            mask_p
+        } else if code_p != 0 {
+            code_p
+        } else {
+            extra_p
+        };
+        Some((proto, mask_b, code_b, extra_b, mask_fl | code_fl | extra_fl))
     }
 }
 
@@ -379,6 +480,12 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
             return status::ERR_INVALID_MSG;
         }
         let arr = unsafe { slice::from_raw_parts_mut(pMsgArray, n) };
+        if let Some(sess) = remote_session::active() {
+            let wire_msgs: Vec<_> = arr.iter().map(remote_session::ffi_to_wire).collect();
+            let (rc, done) = sess.write_msgs(ChannelID as u32, &wire_msgs, Timeout as u32);
+            unsafe { *pNumMsgs = done as c_ulong };
+            return rc;
+        }
         let mut msgs: Vec<_> = arr.iter().map(backend::Msg::from_ffi).collect();
         let (rc, done) = engine::write_msgs(ChannelID as u32, &mut msgs, ms(Timeout));
         unsafe { *pNumMsgs = done as c_ulong };
@@ -424,6 +531,17 @@ pub unsafe extern "system" fn PassThruReadMsgs(
             return status::ERR_INVALID_MSG;
         }
         let arr = unsafe { slice::from_raw_parts_mut(pMsgArray, want) };
+        if let Some(sess) = remote_session::active() {
+            let (rc, got) = sess.read_msgs(ChannelID as u32, want as u32, Timeout as u32);
+            let mut written = 0usize;
+            for (m, slot) in got.iter().zip(arr.iter_mut()) {
+                if remote_session::wire_to_ffi(m, slot) {
+                    written += 1;
+                }
+            }
+            unsafe { *pNumMsgs = written as c_ulong };
+            return rc;
+        }
         let (rc, got) = engine::read_msgs(ChannelID as u32, want, ms(Timeout));
         let mut written = 0usize;
         for (m, slot) in got.iter().zip(arr.iter_mut()) {
@@ -444,10 +562,17 @@ pub unsafe extern "system" fn PassThruReadMsgs(
             }
         }
         unsafe { *pNumMsgs = written as c_ulong };
-        // An empty read reports ERR_BUFFER_EMPTY (what Openport returns),
-        // not ERR_TIMEOUT — DAS treats 0x09 from ReadMsgs as a wire fault.
         if written == 0 && (rc == status::STATUS_NOERROR || rc == status::ERR_TIMEOUT) {
-            status::ERR_BUFFER_EMPTY
+            match engine::active_persona().empty_read_status {
+                profiles::EmptyReadStatus::AlwaysBufferEmpty => status::ERR_BUFFER_EMPTY,
+                profiles::EmptyReadStatus::Standard => {
+                    if Timeout == 0 {
+                        status::ERR_BUFFER_EMPTY
+                    } else {
+                        status::ERR_TIMEOUT
+                    }
+                }
+            }
         } else {
             rc
         }
@@ -483,6 +608,9 @@ pub unsafe extern "system" fn PassThruIoctl(
     pOutput: *mut c_void,
 ) -> i32 {
     guard_t!("Ioctl", {
+        if let Some(sess) = remote_session::active() {
+            return remote_session::ioctl(&sess, ChannelID as u32, IoctlID as u32, pInput, pOutput);
+        }
         match IoctlID as u32 {
             ioctl::GET_CONFIG => {
                 if pInput.is_null() {
@@ -497,9 +625,13 @@ pub unsafe extern "system" fn PassThruIoctl(
                 let mut pairs: Vec<(u32, u32)> =
                     arr.iter().map(|c| (c.Parameter as u32, c.Value as u32)).collect();
                 let rc = engine::ioctl_get_config(ChannelID as u32, &mut pairs);
-                for (c, (_, v)) in arr.iter_mut().zip(pairs) {
-                    c.Value = v;
+                for (c, (_, v)) in arr.iter_mut().zip(&pairs) {
+                    c.Value = *v;
                 }
+                tlog!(
+                    "Ioctl GET_CONFIG ch={ChannelID} rc={rc:#06X} [{}]",
+                    format_config_pairs(&pairs)
+                );
                 rc
             }
             ioctl::SET_CONFIG => {
@@ -514,6 +646,10 @@ pub unsafe extern "system" fn PassThruIoctl(
                     unsafe { slice::from_raw_parts(list.ConfigPtr as *const SCONFIG, list.NumOfParams as usize) };
                 let pairs: Vec<(u32, u32)> =
                     arr.iter().map(|c| (c.Parameter as u32, c.Value as u32)).collect();
+                tlog!(
+                    "Ioctl SET_CONFIG ch={ChannelID} [{}]",
+                    format_config_pairs(&pairs)
+                );
                 engine::ioctl_set_config(ChannelID as u32, &pairs)
             }
             ioctl::READ_VBATT => {
@@ -523,6 +659,7 @@ pub unsafe extern "system" fn PassThruIoctl(
                 let (rc, mv) = engine::ioctl_read_vbatt();
                 if rc == status::STATUS_NOERROR {
                     unsafe { *(pOutput as *mut c_ulong) = mv as c_ulong };
+                    tlog!("Ioctl READ_VBATT mv={mv}");
                 }
                 rc
             }
@@ -545,7 +682,9 @@ pub unsafe extern "system" fn PassThruIoctl(
                     return status::ERR_INVALID_MSG;
                 }
                 let bytes = unsafe { slice::from_raw_parts(inb.BytePtr as *const u8, inb.NumOfBytes as usize) };
-                let (rc, resp) = engine::ioctl_five_baud_init(ChannelID as u32, bytes[0], Duration::from_secs(5));
+                let addr = bytes[0];
+                tlog!("Ioctl FIVE_BAUD_INIT ch={ChannelID} addr={addr:#04X}");
+                let (rc, resp) = engine::ioctl_five_baud_init(ChannelID as u32, addr, Duration::from_secs(5));
                 if rc == status::STATUS_NOERROR {
                     let outb = unsafe { &mut *(pOutput as *mut SBYTE_ARRAY) };
                     if outb.BytePtr.is_null() || outb.NumOfBytes < 2 {
@@ -553,6 +692,12 @@ pub unsafe extern "system" fn PassThruIoctl(
                     }
                     let ob = unsafe { slice::from_raw_parts_mut(outb.BytePtr as *mut u8, 2) };
                     ob.copy_from_slice(&resp);
+                    outb.NumOfBytes = 2;
+                    tlog!(
+                        "Ioctl FIVE_BAUD_INIT ch={ChannelID} kw={:02X} {:02X}",
+                        resp[0],
+                        resp[1]
+                    );
                 }
                 rc
             }
@@ -562,12 +707,20 @@ pub unsafe extern "system" fn PassThruIoctl(
                 }
                 let req = unsafe { &*(pInput as *const PASSTHRU_MSG) };
                 let m = backend::Msg::from_ffi(req);
+                tlog!(
+                    "Ioctl FAST_INIT ch={ChannelID} tx={}",
+                    hex_bytes(&m.data)
+                );
                 let (rc, resp) = engine::ioctl_fast_init(ChannelID as u32, &m, Duration::from_secs(5));
                 if rc == status::STATUS_NOERROR {
                     let out = unsafe { &mut *(pOutput as *mut PASSTHRU_MSG) };
                     if !resp.write_to_ffi(out) {
                         return status::ERR_BUFFER_OVERFLOW;
                     }
+                    tlog!(
+                        "Ioctl FAST_INIT ch={ChannelID} rx={}",
+                        hex_bytes(&resp.data)
+                    );
                 }
                 rc
             }
@@ -598,6 +751,47 @@ pub unsafe extern "system" fn PassThruIoctl(
                     IoctlID as u32 == ioctl::SW_CAN_HS,
                 )
             }
+            ioctl::GET_DEVICE_INFO | ioctl::GET_PROTOCOL_INFO => {
+                // SAE J2534-2:
+                // - GET_DEVICE_INFO: (DeviceID, 0x800C, NULL, SPARAM_LIST*) [or pInput if pOutput is NULL]
+                // - GET_PROTOCOL_INFO: either (DeviceID, 0x800D, &ProtocolID, SPARAM_LIST*)
+                //   before Connect, or (ChannelID, 0x800D, NULL, SPARAM_LIST*) on an open channel.
+                let proto_query = IoctlID as u32 == ioctl::GET_PROTOCOL_INFO
+                    && !pInput.is_null()
+                    && !pOutput.is_null();
+                let ptr = if !pOutput.is_null() { pOutput } else { pInput };
+                if ptr.is_null() {
+                    return status::ERR_NULL_PARAMETER;
+                }
+                let list = unsafe { &*(ptr as *const SPARAM_LIST) };
+                if list.ParamPtr.is_null() && list.NumOfParams > 0 {
+                    return status::ERR_NULL_PARAMETER;
+                }
+                let arr = if list.NumOfParams == 0 {
+                    &mut []
+                } else {
+                    unsafe { slice::from_raw_parts_mut(list.ParamPtr as *mut SPARAM, list.NumOfParams as usize) }
+                };
+                let mut triples: Vec<(u32, u32, u32)> = arr
+                    .iter()
+                    .map(|p| (p.Parameter, p.Value, p.Supported))
+                    .collect();
+                let rc = if IoctlID as u32 == ioctl::GET_DEVICE_INFO {
+                    engine::ioctl_get_device_info(ChannelID as u32, &mut triples)
+                } else if proto_query {
+                    let proto_id = unsafe { *(pInput as *const c_ulong) as u32 };
+                    engine::ioctl_get_protocol_info_by_id(ChannelID as u32, proto_id, &mut triples)
+                } else {
+                    engine::ioctl_get_protocol_info(ChannelID as u32, &mut triples)
+                };
+                if rc == status::STATUS_NOERROR {
+                    for (dst, (_, v, s)) in arr.iter_mut().zip(&triples) {
+                        dst.Value = *v;
+                        dst.Supported = *s;
+                    }
+                }
+                rc
+            }
             _ => status::ERR_INVALID_IOCTL_ID,
         }
     }, format_args!("ch={ChannelID} id={IoctlID:#x} in={:p} out={:p}", pInput, pOutput))
@@ -611,16 +805,20 @@ use std::ffi::c_void;
 #[no_mangle]
 pub unsafe extern "system" fn PassThruSetProgrammingVoltage(
     DeviceID: c_ulong,
-    _Pin: c_ulong,
+    Pin: c_ulong,
     Voltage: c_ulong,
 ) -> i32 {
-    guard_t!("SetProgVoltage", engine::set_programming_voltage(
-        DeviceID as u32,
-        Voltage as u32
-    ), format_args!("dev={DeviceID} v={Voltage}"))
-    // Note: Pin is accepted and ignored — the AP253-style relay pin map does
-    // not apply to the AP200, which exposes programming voltage on pin 16
-    // only. (Confirmed against Autel's own driver behaviour.)
+    guard_t!(
+        "SetProgVoltage",
+        if let Some(sess) = remote_session::active() {
+            sess.set_programming_voltage(DeviceID as u32, Pin as u32, Voltage as u32)
+                .err()
+                .unwrap_or(status::STATUS_NOERROR)
+        } else {
+            engine::set_programming_voltage(DeviceID as u32, Pin as u32, Voltage as u32)
+        },
+        format_args!("dev={DeviceID} pin={Pin} v={Voltage}")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -640,6 +838,16 @@ pub unsafe extern "system" fn PassThruStartPeriodicMsg(
         if pMsg.is_null() || pPeriodicMsgID.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
+        if let Some(sess) = remote_session::active() {
+            let wm = remote_session::ffi_to_wire(unsafe { &*pMsg });
+            return match sess.start_periodic(ChannelID as u32, &wm, Interval as u32) {
+                Ok(id) => {
+                    unsafe { *pPeriodicMsgID = id as c_ulong };
+                    status::STATUS_NOERROR
+                }
+                Err(rc) => rc,
+            };
+        }
         let m = backend::Msg::from_ffi(unsafe { &*pMsg });
         let (rc, id) = engine::start_periodic(ChannelID as u32, &m, Interval as u32);
         if rc == status::STATUS_NOERROR {
@@ -656,8 +864,18 @@ pub unsafe extern "system" fn PassThruStopPeriodicMsg(
     ChannelID: c_ulong,
     PeriodicMsgID: c_ulong,
 ) -> i32 {
-    let _ = ChannelID;
-    guard_t!("StopPeriodicMsg", engine::stop_periodic(PeriodicMsgID as u32), format_args!("id={PeriodicMsgID}"))
+    guard_t!(
+        "StopPeriodicMsg",
+        if let Some(sess) = remote_session::active() {
+            sess.stop_periodic(ChannelID as u32, PeriodicMsgID as u32)
+                .err()
+                .unwrap_or(status::STATUS_NOERROR)
+        } else {
+            let _ = ChannelID;
+            engine::stop_periodic(PeriodicMsgID as u32)
+        },
+        format_args!("id={PeriodicMsgID}")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -680,9 +898,14 @@ pub unsafe extern "system" fn PassThruGetLastError(pError: *mut c_char) -> i32 {
         if pError.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
-        let buf = unsafe { std::slice::from_raw_parts_mut(pError as *mut u8, j2534_spec::ERROR_DESCRIPTION_MAX) };
+        if let Some(sess) = remote_session::active() {
+            if let Ok(msg) = sess.last_error() {
+                unsafe { write_cstr(pError, j2534_spec::ERROR_DESCRIPTION_MAX, &msg) };
+                return status::STATUS_NOERROR;
+            }
+        }
         let msg = engine::LAST_ERROR.lock().map(|s| s.clone()).unwrap_or_default();
-        copy_cstr(buf, msg.as_bytes());
+        unsafe { write_cstr(pError, j2534_spec::ERROR_DESCRIPTION_MAX, &msg) };
         status::STATUS_NOERROR
     })
 }
@@ -708,9 +931,11 @@ pub unsafe extern "system" fn PassThruGetSerial(pSerial: *mut c_char) -> i32 {
         if pSerial.is_null() {
             return status::ERR_NULL_PARAMETER;
         }
-        let buf = unsafe { std::slice::from_raw_parts_mut(pSerial as *mut u8, 17) };
-        let serial = backend::device_serial();
-        copy_cstr(buf, serial.as_bytes());
+        let serial = engine::active_persona()
+            .identity_override
+            .and_then(|o| o.serial)
+            .unwrap_or_else(backend::device_serial);
+        unsafe { write_cstr(pSerial, 17, &serial) };
         status::STATUS_NOERROR
     })
 }

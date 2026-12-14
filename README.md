@@ -34,12 +34,24 @@ small capability-driven device profiles.
 ## Supported J2534 Protocols
 
 - **SAE J2534-1 (`04.04`):** `CAN`, `ISO15765` (hardware ISO-TP + flow-control
-  filters), `ISO9141` (5-baud init + K-line checksum handling), `ISO14230`
-  (KWP2000 5-baud and fast init), `J1850VPW`, `J1850PWM`.
-- **J2534-2 Pin-Switched (`*_PS` + `SET_CONFIG(J1962_PINS = 0x8001)`):**
-  `CAN_PS (0x8004)`, `ISO15765_PS (0x8005)`, `ISO9141_PS (0x8002)`,
-  `ISO14230_PS (0x8003)`, `J1850VPW_PS (0x8000)`, `J1850PWM_PS (0x8001)` on all
-  three supported adapters.
+  filters), `ISO9141` (5-baud & fast init + K-line checksum handling),
+  `ISO14230` (KWP2000 5-baud and fast init), `J1850VPW`, `J1850PWM`.
+- **SAE J2534-2 Capability Discovery & Pin-Switching:** `GET_DEVICE_INFO
+  (0x800C)`, `GET_PROTOCOL_INFO (0x800D)` (live hardware capacities per
+  adapter), and `*_PS` + `SET_CONFIG(J1962_PINS = 0x8001)` (`CAN_PS 0x8004`,
+  `ISO15765_PS 0x8005`, `ISO9141_PS 0x8002`, `ISO14230_PS 0x8003`,
+  `J1850VPW_PS 0x8000`, `J1850PWM_PS 0x8001`) on all three supported adapters.
+- **Multi-Channel & Multi-Bus Engine:**
+  - **Same-bus logical multiplexing:** up to 8 logical `ISO15765` / `CAN`
+    channels share one physical MCU channel with per-channel RX demux queues,
+    isolated `CLEAR_RX_BUFFER` / `CLEAR_MSG_FILTERS` / `Periodic` ownership,
+    and automatic host-scheduled periodic overflow past AP200/AP2500's 5-entry
+    MCU limit (keeping `TesterPresent` and diagnostic sessions alive across
+    coexisting ECU channels).
+  - **Silicon-gated multi-bus concurrency:** a single cooperative round-robin
+    `RxScheduler` polls up to 3 active physical channels over one Bluetooth
+    link with strict J1962 pin-overlap and transceiver-slot enforcement
+    (including TopScan dual-CAN `CAN0` `6+14` + `CAN1` muxed pins).
 - **Single-Wire & Fault-Tolerant CAN:** `SW_ISO15765_PS (0x8007)`,
   `SW_CAN_PS (0x8008)` (`SW_CAN_HS = 0x8000` / `SW_CAN_NS = 0x8001`),
   `FT_CAN_PS (0x800F)`, `FT_ISO15765_PS (0x8010)`.
@@ -54,12 +66,15 @@ small capability-driven device profiles.
 
 ### Windows (Windows 10 / 11)
 
-Pair your adapter in Windows Bluetooth settings first, then install using one
-of the packaged releases (or build from source with `scripts/package_windows.sh`):
+Install using one of the packaged releases (or build from source with
+`scripts/package_windows.sh`), then click **Rescan** in VCI Bridge to discover
+and pair your Bluetooth VCI directly (or pair it first in Windows Bluetooth
+settings):
 
 1. **MSI installer:** run `VCI-Bridge-<version>-x64.msi` on 64-bit Windows
    (installs both 64-bit and 32-bit WOW64 drivers — DAS/Xentry and FORScan are
-   32-bit) or `VCI-Bridge-<version>-x86.msi` on 32-bit Windows.
+   32-bit) or `VCI-Bridge-<version>-x86.msi` on 32-bit Windows. Supports silent
+   installs via `msiexec /i VCI-Bridge-<version>-x64.msi /qn`.
 2. **Zip + reversible script:** unzip `VCI-Bridge-<version>-windows.zip` and
    run in an elevated PowerShell:
    ```powershell
@@ -118,20 +133,25 @@ VCIBRIDGE_PORT=/dev/rfcomm0 your-j2534-app
 
 ## Connection Manager & Native Tray
 
-`vcibridge-manager` holds the Bluetooth RFCOMM link open across rapid
+`vcibridge-manager` owns the single unified J2534 state machine (`engine.rs` +
+`J2534RpcBackend`), holds the Bluetooth RFCOMM link open across rapid
 `PassThruOpen`/`PassThruClose` cycles, sends idle `READ_VBATT` keepalives
-(never overlapping active requests), serves J2534 clients over localhost RPC
-(`127.0.0.1:25340`), and provides an HTTP API and browser UI
+(never overlapping active requests), serves J2534 clients over localhost
+(`127.0.0.1:25340`), manages per-client presentation personas
+(`standard-j2534-2`, `das-partj`, `openport-2.0`, `opentopscan-vendor`,
+`true-hardware`), and provides an HTTP API and browser UI
 (`http://127.0.0.1:25341`).
 
 `vcibridge-tray` is the lightweight native menu-bar / system-tray UI (`egui` +
 `tray-icon`) for Windows and macOS:
-- **Adapters:** switch between paired adapters, pair new adapters, or use the
+- **Adapters:** discover nearby Bluetooth VCIs (including unpaired adapters on
+  Windows 11 via live Classic inquiry), switch between adapters, or use the
   built-in bench simulator (`--mock`).
 - **Pins:** live OBD-II pin indicator and optional manual `J1962_PINS` override.
 - **Settings:** capability-gated options persisted to `settings.json` (also
   configurable from the CLI via `vcibridge-manager config list|get|set`; see
-  [docs/MANAGER_OPTIONS.md](docs/MANAGER_OPTIONS.md)).
+  [docs/MANAGER_OPTIONS.md](docs/MANAGER_OPTIONS.md)), plus client persona
+  selection and DAS `slave.ini` setup preview/apply in the web UI.
 - **Log:** real-time RPC frame log for troubleshooting.
 
 ---
@@ -159,9 +179,9 @@ cargo run --bin vcibridge-probe -- selftest
 ## Architecture & Technical Docs
 
 ```
-Desktop J2534 app ─ C ABI ─▶ vcibridge (cdylib) ─▶ engine.rs ─▶ Ap200Backend ─▶ LiveLink
-                                                                     ▲
-                      vcibridge-tray ◀─ HTTP :25341 ─▶ vcibridge-manager (BT RFCOMM :25340)
+Desktop J2534 app ─ C ABI ─▶ vcibridge (cdylib) ─▶ remote_session.rs ─▶ TCP :25340
+                                                                            │
+  vcibridge-tray ◀─ HTTP :25341 ─▶ vcibridge-manager (session.rs ─▶ engine.rs ─▶ J2534RpcBackend)
 
 Android client app ─ libpassthru.so ─▶ AF_UNIX fd ─▶ session.rs ─▶ engine.rs ─▶ Kotlin BT SPP
 ```

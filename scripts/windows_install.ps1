@@ -1,5 +1,5 @@
-# Permanent VCI Bridge install on Windows, optionally replacing an older
-# "Autel AP200" install. Reversible with -Restore.
+# Permanent VCI Bridge install on a Windows test machine, replacing the old
+# "Autel AP200" install (project T-013/T-020). Reversible with -Restore.
 #
 #   -Server http://<mac-ip>:18080   download x86/ and x64/ builds from the Mac
 #   (no -Server)                    install the x86/ and x64/ folders next to this
@@ -21,7 +21,7 @@
 #     loads the DLL and no manager runs, the DLL starts one, and the manager
 #     starts the tray. The manager binds to the most recently used adapter.
 #   * makes the DLL log writable for the DAS user (C:\ProgramData\vcibridge.log)
-param([string]$Server = "", [switch]$Restore)
+param([string]$Server = "", [switch]$Restore, [switch]$RpcTrace)
 $ErrorActionPreference = "Continue"
 $inst = "C:\Program Files\VCI Bridge J2534"
 $bk = "C:\VciBridge\backup"
@@ -64,7 +64,7 @@ if ($Restore) {
     return
 }
 
-New-Item -ItemType Directory -Force -Path $bk, $data, "$inst\x86", "$inst\x64" | Out-Null
+New-Item -ItemType Directory -Force -Path $data, "$inst\x86", "$inst\x64" | Out-Null
 Stop-All
 
 # 1. Files.
@@ -92,10 +92,12 @@ if ($Server) {
 # 2. Back up the old install's registry entries, task and DAS config (once).
 foreach ($b in $keys.Keys) {
     if ((Test-Path "HKLM:\$($keys[$b])\$oldKey") -and -not (Test-Path "$bk\old_$b.reg")) {
+        New-Item -ItemType Directory -Force -Path $bk | Out-Null
         reg export "HKLM\$($keys[$b])\$oldKey" "$bk\old_$b.reg" /y | Out-Null; "backed up old $b registry entry"
     }
 }
 if ((Get-ScheduledTask -TaskName $oldTask -ErrorAction SilentlyContinue) -and -not (Test-Path "$bk\$oldTask.xml")) {
+    New-Item -ItemType Directory -Force -Path $bk | Out-Null
     Export-ScheduledTask -TaskName $oldTask | Set-Content "$bk\$oldTask.xml"; "backed up $oldTask"
 }
 foreach ($ini in $inis) { if ((Test-Path $ini) -and -not (Test-Path "$ini.vcibridge.bak")) { Copy-Item $ini "$ini.vcibridge.bak" } }
@@ -123,16 +125,22 @@ Get-ChildItem "C:\Users\*\AppData\Roaming\FORScan\settings.ini" -ErrorAction Sil
     }
 }
 Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false -ErrorAction SilentlyContinue
+# The test-only task from windows_switch.ps1, if present, is replaced below.
 
-# 4. Logs writable by the interactive user.
+# 4. Logs writable by the DAS/J2534 user; RPC frame tracing is off by default
+#    for release installs (enable via -RpcTrace or the tray/web Settings toggle).
 $dllLog = "C:\ProgramData\vcibridge.log"
 if (-not (Test-Path $dllLog)) { New-Item -ItemType File -Path $dllLog | Out-Null }
 icacls $dllLog /grant "*S-1-5-32-545:(M)" | Out-Null      # BUILTIN\Users: modify
 icacls $data /grant "*S-1-5-32-545:(OI)(CI)(M)" | Out-Null
-[Environment]::SetEnvironmentVariable("VCIBRIDGE_RPC_TRACE", "1", "Machine")
+if ($RpcTrace) {
+    [Environment]::SetEnvironmentVariable("VCIBRIDGE_RPC_TRACE", "1", "Machine")
+} else {
+    [Environment]::SetEnvironmentVariable("VCIBRIDGE_RPC_TRACE", $null, "Machine")
+}
 
 # 5. Start-menu shortcut, and start the tray now in the interactive user's
-#    session (an on-demand task: non-interactive installer children can't show a tray).
+#    session (an on-demand task: WinRM/installer children can't show a tray).
 #    The tray starts the manager (--no-tray) if none is running.
 $trayExe = "$inst\x64\vcibridge-tray.exe"
 $ws = New-Object -ComObject WScript.Shell

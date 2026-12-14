@@ -4,15 +4,15 @@
 //! The app owns the Bluetooth RFCOMM socket (Android apps can't open one
 //! from native code) and relays its bytes into one end of a socketpair. The
 //! other end comes here through [`attach`], which installs the shared
-//! backend over it (`Ap200Backend::with_stream_transport`). From then on
+//! backend over it (`J2534RpcBackend::with_stream_transport`). From then on
 //! the engine runs exactly as in the desktop driver.
 //!
 //! Every entry point catches panics: a panic must never unwind into the JVM.
 
-use crate::backend::ap200::{self, Ap200Backend};
+use crate::backend::j2534_rpc::{self, J2534RpcBackend};
 use crate::engine;
 use jni::objects::{JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jint, jintArray, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -61,7 +61,7 @@ pub extern "system" fn Java_org_vcibridge_android_VciCore_profileForName(
     bt_name: JString,
 ) -> jstring {
     let name = get_string(&mut env, &bt_name);
-    match guard(None, || ap200::profile_for_bt_name(&name).map(|p| p.name)) {
+    match guard(None, || j2534_rpc::profile_for_bt_name(&name).map(|p| p.name)) {
         Some(p) => new_string(&mut env, p),
         None => std::ptr::null_mut(),
     }
@@ -75,7 +75,7 @@ pub extern "system" fn Java_org_vcibridge_android_VciCore_profileDescription(
     profile: JString,
 ) -> jstring {
     let name = get_string(&mut env, &profile);
-    let d = guard("", || ap200::profile_by_name(&name).map(|p| p.description).unwrap_or(""));
+    let d = guard("", || j2534_rpc::profile_by_name(&name).map(|p| p.description).unwrap_or(""));
     new_string(&mut env, d)
 }
 
@@ -97,13 +97,13 @@ pub extern "system" fn Java_org_vcibridge_android_VciCore_attach(
     // SAFETY: the caller hands over an fd it no longer owns (detachFd).
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     guard(ERR_FAILED, move || {
-        let Some(p) = ap200::profile_by_name(&name) else {
+        let Some(p) = j2534_rpc::profile_by_name(&name) else {
             engine::set_last_error(format!("unknown profile {name:?}"));
             return j2534_spec::status::ERR_INVALID_DEVICE_ID;
         };
         engine::uninstall_backend();
         engine::install_backend(Box::new(
-            Ap200Backend::with_profile(p.clone()).with_stream_transport(stream),
+            J2534RpcBackend::with_profile(p.clone()).with_stream_transport(stream),
         ));
         j2534_spec::status::STATUS_NOERROR
     })
@@ -237,6 +237,105 @@ pub extern "system" fn Java_org_vcibridge_android_VciCore_serveSession(
             Err(rc) => rc,
         },
     )
+}
+
+/// Serve a pass-thru session (android/spec/PROTOCOL.md) on `fd` with explicit
+/// `auto_match` and optional `manual_persona` override resolved against the
+/// compiled-in profile catalog.
+#[no_mangle]
+pub extern "system" fn Java_org_vcibridge_android_VciCore_serveSessionWithPersona(
+    mut env: JNIEnv,
+    _: JClass,
+    fd: jint,
+    client: JString,
+    package_name: JString,
+    auto_match: jboolean,
+    manual_persona: JString,
+) -> jint {
+    let client = get_string(&mut env, &client);
+    let package_name = get_string(&mut env, &package_name);
+    let manual = if manual_persona.is_null() {
+        String::new()
+    } else {
+        get_string(&mut env, &manual_persona)
+    };
+    if fd < 0 {
+        return j2534_spec::status::ERR_NULL_PARAMETER;
+    }
+    // SAFETY: the caller hands over an fd it no longer owns (detachFd).
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    guard(ERR_FAILED, move || {
+        let manual_opt = (!manual.trim().is_empty()).then_some(manual.as_str());
+        let resolved = crate::profiles::ProfileCatalog::builtin().resolve(
+            None,
+            Some(&package_name),
+            None,
+            auto_match == JNI_TRUE,
+            manual_opt,
+        );
+        match crate::session::start_unix_with_persona(
+            stream,
+            client,
+            package_name,
+            resolved.persona,
+        ) {
+            Ok(()) => 0,
+            Err(rc) => rc,
+        }
+    })
+}
+
+/// Built-in persona presets, one `id\tlabel\n` line per entry, so the Android
+/// UI always matches the Rust catalog.
+#[no_mangle]
+pub extern "system" fn Java_org_vcibridge_android_VciCore_availablePersonas(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let s = guard(String::new(), || {
+        crate::profiles::ProfileCatalog::builtin()
+            .personas
+            .into_iter()
+            .map(|p| format!("{}\t{}\n", p.id, p.label))
+            .collect()
+    });
+    new_string(&mut env, &s)
+}
+
+/// Currently active persona ID (e.g. `"standard-j2534-2"`).
+#[no_mangle]
+pub extern "system" fn Java_org_vcibridge_android_VciCore_activePersona(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let id = guard(crate::profiles::STANDARD_PERSONA_ID.into(), || {
+        engine::active_persona().id
+    });
+    new_string(&mut env, &id)
+}
+
+/// Live J2534 protocol IDs supported by the currently attached adapter
+/// (intersected with the active persona's optional protocol mask).
+#[no_mangle]
+pub extern "system" fn Java_org_vcibridge_android_VciCore_supportedProtocols(
+    env: JNIEnv,
+    _: JClass,
+) -> jintArray {
+    let protos: Vec<jint> = guard(Vec::new(), || {
+        engine::supported_protocols()
+            .into_iter()
+            .map(|p| p as jint)
+            .collect()
+    });
+    match env.new_int_array(protos.len() as i32) {
+        Ok(arr) => {
+            if !protos.is_empty() {
+                let _ = env.set_int_array_region(&arr, 0, &protos);
+            }
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 /// The app using the active session, or null.

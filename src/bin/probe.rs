@@ -10,7 +10,7 @@
 //! * `probe hex <file>` — raw hexdump of extracted candidate frames.
 
 use std::os::raw::c_ulong;
-use vcibridge::backend::ap200::{self, crc32c_ap200, Decoder, WireSpec};
+use vcibridge::backend::j2534_rpc::{self, crc32c_ap200, Decoder, WireSpec};
 use j2534_spec::{protocol, PASSTHRU_MSG};
 use std::io::Read;
 use std::path::PathBuf;
@@ -22,17 +22,24 @@ fn main() {
     // VCIBRIDGE_PORT=rfcomm://...) delivers RX on the main dispatch queue,
     // so the main thread pumps its run loop while the workload runs on a
     // worker thread. Same path for both adapters; harmless for serial.
-    if cmd == "run" && args.iter().any(|a| a == "--topscan" || a == "--ap200" || a == "--ap2500") {
+    if (cmd == "run" || cmd == "info")
+        && args.iter().any(|a| a == "--topscan" || a == "--ap200" || a == "--ap2500")
+    {
+        let cmd_owned = cmd.to_string();
         let work = args[1..].to_vec();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done2 = done.clone();
         let worker = std::thread::spawn(move || {
-            let code = cmd_run(&work);
+            let code = if cmd_owned == "info" {
+                cmd_info(&work)
+            } else {
+                cmd_run(&work)
+            };
             done2.store(true, std::sync::atomic::Ordering::SeqCst);
             code
         });
         #[cfg(target_os = "macos")]
-        vcibridge::backend::ap200::rfcomm::pump_main_runloop(&done);
+        vcibridge::backend::j2534_rpc::rfcomm::pump_main_runloop(&done);
         #[cfg(not(target_os = "macos"))]
         while !done.load(std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -41,11 +48,12 @@ fn main() {
     }
     let code = match cmd {
         "run" => cmd_run(&args[1..]),
+        "info" => cmd_info(&args[1..]),
         "analyze" => cmd_analyze(&args[1..]),
         "hex" => cmd_hex(&args[1..]),
         "selftest" => cmd_selftest(),
         "-h" | "--help" | "help" => {
-            println!("usage: vcibridge-probe [run|analyze <btsnoop>|hex <file>|selftest]");
+            println!("usage: vcibridge-probe [run|info|analyze <btsnoop>|hex <file>|selftest] [--json] [--ap200|--ap2500|--topscan]");
             0
         }
         other => {
@@ -56,56 +64,205 @@ fn main() {
     std::process::exit(code);
 }
 
+fn install_selected_backend(args: &[String]) -> Result<&'static str, String> {
+    // Keep probe/CLI runs on strict Standard J2534-2 without registering
+    // `vcibridge-probe` in a running manager's client list (audit M-7).
+    vcibridge::engine::set_active_persona(vcibridge::profiles::standard_j2534_2());
+    let use_ap2500 = args.iter().any(|a| a == "--ap2500");
+    let use_port = use_ap2500 || args.iter().any(|a| a == "--ap200");
+    let use_topscan = args.iter().any(|a| a == "--topscan");
+    if use_topscan {
+        let profile = topscan_ab_profile(args)?;
+        vcibridge::engine::install_backend(Box::new(
+            vcibridge::backend::topscan::TopscanBackend::with_profile(profile),
+        ));
+        Ok("topscan")
+    } else if use_ap2500 {
+        vcibridge::engine::install_backend(Box::new(j2534_rpc::J2534RpcBackend::with_profile(
+            j2534_rpc::AP2500_PROFILE.clone(),
+        )));
+        Ok("ap2500")
+    } else if use_port {
+        vcibridge::engine::install_backend(Box::new(j2534_rpc::J2534RpcBackend::default()));
+        Ok("ap200")
+    } else {
+        vcibridge::engine::install_backend(Box::new(
+            vcibridge::backend::mock::MockBackend::new(),
+        ));
+        Ok("mock")
+    }
+}
+
+fn probe_capabilities_json(selected: &str) -> (i32, vcibridge::json::Json) {
+    use vcibridge::json::Json as J;
+    let t0 = std::time::Instant::now();
+    let open_rc = vcibridge::engine::open(None);
+    let open_ms = t0.elapsed().as_millis() as u64;
+    if open_rc != 0 {
+        let last_err = vcibridge::engine::LAST_ERROR
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let bootloader = last_err.to_ascii_lowercase().contains("bootloader");
+        return (
+            2,
+            J::Obj(vec![
+                ("ok".into(), J::Bool(false)),
+                ("adapter".into(), J::Str(selected.into())),
+                ("open_rc".into(), J::Num(open_rc as f64)),
+                ("open_ms".into(), J::Num(open_ms as f64)),
+                ("bootloader".into(), J::Bool(bootloader)),
+                ("error".into(), J::Str(last_err)),
+            ]),
+        );
+    }
+
+    let mut api_buf = [0u8; j2534_spec::API_VERSION_MAX];
+    let mut fw_buf = [0u8; j2534_spec::FIRMWARE_VERSION_MAX];
+    let _ = vcibridge::engine::read_version(1, &mut api_buf, &mut fw_buf);
+    let fw = cstr(&fw_buf);
+    let api = cstr(&api_buf);
+
+    let tv = std::time::Instant::now();
+    let (vrc, vbatt_mv) = vcibridge::engine::ioctl_read_vbatt();
+    let vbatt_ms = tv.elapsed().as_millis() as u64;
+
+    let mut dev_info = [
+        (j2534_spec::device_info::J1962_PIN_MUX_MASK, 0, 0),
+        (j2534_spec::device_info::FD_CAN_PS_MAX_CHANNELS, 0, 0),
+        (j2534_spec::device_info::SW_CAN_PS_MAX_CHANNELS, 0, 0),
+        (j2534_spec::device_info::FT_CAN_PS_MAX_CHANNELS, 0, 0),
+    ];
+    let _ = vcibridge::engine::ioctl_get_device_info(1, &mut dev_info);
+    let protos = vcibridge::engine::supported_protocols();
+    let (name, _) = vcibridge::engine::active_backend_summary()
+        .unwrap_or_else(|| (selected.into(), fw.clone()));
+    let persona = vcibridge::engine::active_persona();
+    vcibridge::engine::close(1);
+
+    let obj = J::Obj(vec![
+        ("ok".into(), J::Bool(true)),
+        ("adapter".into(), J::Str(name)),
+        ("firmware".into(), J::Str(fw)),
+        ("api_version".into(), J::Str(api)),
+        ("persona".into(), J::Str(persona.id)),
+        ("bootloader".into(), J::Bool(false)),
+        ("open_ms".into(), J::Num(open_ms as f64)),
+        ("vbatt_rc".into(), J::Num(vrc as f64)),
+        ("vbatt_mv".into(), J::Num(vbatt_mv as f64)),
+        ("vbatt_ms".into(), J::Num(vbatt_ms as f64)),
+        ("pin_mux_mask".into(), J::Str(format!("0x{:08X}", dev_info[0].1))),
+        ("can_fd".into(), J::Bool(dev_info[1].1 > 0)),
+        ("sw_can".into(), J::Bool(dev_info[2].1 > 0)),
+        ("ft_can".into(), J::Bool(dev_info[3].1 > 0)),
+        (
+            "protocols".into(),
+            J::Arr(protos.into_iter().map(|p| J::Num(p as f64)).collect()),
+        ),
+    ]);
+    (0, obj)
+}
+
+fn cmd_info(args: &[String]) -> i32 {
+    let as_json = args.iter().any(|a| a == "--json");
+    let selected = match install_selected_backend(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let (code, obj) = probe_capabilities_json(selected);
+    if as_json {
+        print!("{}", obj.to_pretty());
+    } else if code == 0 {
+        println!(
+            "adapter={} fw={} api={} vbatt={}mV pin_mux={} can_fd={} open={}ms vbatt_rtt={}ms",
+            obj.get("adapter").and_then(|v| v.as_str()).unwrap_or("?"),
+            obj.get("firmware").and_then(|v| v.as_str()).unwrap_or("?"),
+            obj.get("api_version").and_then(|v| v.as_str()).unwrap_or("?"),
+            obj.get("vbatt_mv").and_then(|v| v.as_u64()).unwrap_or(0),
+            obj.get("pin_mux_mask").and_then(|v| v.as_str()).unwrap_or("0x0"),
+            obj.get("can_fd").and_then(|v| v.as_bool()).unwrap_or(false),
+            obj.get("open_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            obj.get("vbatt_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        );
+    } else {
+        eprintln!(
+            "open failed: rc={} {}",
+            obj.get("open_rc").and_then(|v| v.as_u64()).unwrap_or(0),
+            obj.get("error").and_then(|v| v.as_str()).unwrap_or("")
+        );
+    }
+    code
+}
+
 // ---------------------------------------------------------------------------
 // run
 // ---------------------------------------------------------------------------
 
 fn cmd_run(args: &[String]) -> i32 {
+    let as_json = args.iter().any(|a| a == "--json");
     let use_ap2500 = args.iter().any(|a| a == "--ap2500");
     let use_port = use_ap2500 || args.iter().any(|a| a == "--ap200");
     let use_topscan = args.iter().any(|a| a == "--topscan");
-    println!(
-        "vcibridge-probe: {}",
-        if use_topscan {
-            "TopScan backend"
-        } else if use_ap2500 {
-            "AP200 backend, AP2500 profile"
-        } else if use_port {
-            "AP200 backend"
-        } else {
-            "mock backend"
-        }
-    );
-
-    // Install the chosen backend, then drive the engine through the same
-    // paths the DLL uses.
-    if use_topscan {
-        // Same J2534 call sequence as the AP200 vehicle suite below: the
-        // only differences on the wire come from the device profile.
-        let profile = match topscan_ab_profile(args) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{e}");
-                return 1;
+    if !as_json {
+        println!(
+            "vcibridge-probe: {}",
+            if use_topscan {
+                "TopScan backend"
+            } else if use_ap2500 {
+                "AP200 backend, AP2500 profile"
+            } else if use_port {
+                "AP200 backend"
+            } else {
+                "mock backend"
             }
-        };
-        vcibridge::engine::install_backend(Box::new(
-            vcibridge::backend::topscan::TopscanBackend::with_profile(profile),
-        ));
-    } else if use_ap2500 {
-        vcibridge::engine::install_backend(Box::new(ap200::Ap200Backend::with_profile(
-            ap200::AP2500_PROFILE.clone(),
-        )));
-    } else if use_port {
-        vcibridge::engine::install_backend(Box::new(ap200::Ap200Backend::default()));
-    } else {
-        vcibridge::engine::install_backend(Box::new(
-            vcibridge::backend::mock::MockBackend::new(),
-        ));
+        );
     }
+
+    let selected = match install_selected_backend(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     if use_port || use_topscan {
+        if as_json {
+            use vcibridge::json::Json as J;
+            let mut lines = Vec::new();
+            let t0 = std::time::Instant::now();
+            let rc = vcibridge::suite::run(&mut |line| lines.push(line.to_string()));
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let full = lines.join("\n");
+            let checks = vcibridge::suite::checks(&full)
+                .into_iter()
+                .map(|(name, passed)| {
+                    J::Obj(vec![
+                        ("name".into(), J::Str(name.into())),
+                        ("passed".into(), J::Bool(passed)),
+                    ])
+                })
+                .collect();
+            let out = J::Obj(vec![
+                ("adapter".into(), J::Str(selected.into())),
+                ("exit_code".into(), J::Num(rc as f64)),
+                ("elapsed_ms".into(), J::Num(elapsed_ms as f64)),
+                ("checks".into(), J::Arr(checks)),
+                ("lines".into(), J::Arr(lines.into_iter().map(J::Str).collect())),
+            ]);
+            print!("{}", out.to_pretty());
+            return rc;
+        }
         // The shared vehicle suite (also run by the Android app).
         return vcibridge::suite::run(&mut |line| println!("{line}"));
+    }
+
+    if as_json {
+        let (code, obj) = probe_capabilities_json(selected);
+        print!("{}", obj.to_pretty());
+        return code;
     }
 
     // Mock backend: a short ISO15765 smoke test.
@@ -113,8 +270,8 @@ fn cmd_run(args: &[String]) -> i32 {
         eprintln!("open failed");
         return 2;
     }
-    let mut api_buf = [0u8; 64];
-    let mut fw_buf = [0u8; 64];
+    let mut api_buf = [0u8; j2534_spec::API_VERSION_MAX];
+    let mut fw_buf = [0u8; j2534_spec::FIRMWARE_VERSION_MAX];
     let _ = vcibridge::engine::read_version(1, &mut api_buf, &mut fw_buf);
     println!("FW     : {}", cstr(&fw_buf));
     let (rc, mv) = vcibridge::engine::ioctl_read_vbatt();
@@ -167,16 +324,17 @@ fn cmd_selftest() -> i32 {
             vcibridge::backend::mock::MockBackend::new(),
         ));
     }
+    vcibridge::engine::set_active_persona(vcibridge::profiles::standard_j2534_2());
     let mut dev: std::os::raw::c_ulong = 0;
-    let name = CString::new("AUTEL AP200").unwrap();
+    let name = CString::new("").unwrap();
     let rc = unsafe { vcibridge::PassThruOpen(name.as_ptr(), &mut dev) };
     println!("Open  -> rc={rc} dev={dev}");
     if rc != 0 {
         return 2;
     }
-    let mut fw = [0u8; 8];
-    let mut api = [0u8; 12];
-    let mut dll = [0u8; 8];
+    let mut fw = [0u8; j2534_spec::FIRMWARE_VERSION_MAX];
+    let mut api = [0u8; j2534_spec::API_VERSION_MAX];
+    let mut dll = [0u8; j2534_spec::DLL_VERSION_MAX];
     let rc = unsafe {
         vcibridge::PassThruReadVersion(
             dev,
@@ -397,10 +555,10 @@ fn cmd_hex(args: &[String]) -> i32 {
 }
 
 /// `--ab key=val[,key=val...]`: the TopScan profile with single rows switched
-/// to the AP200 value or off, for one-at-a-time A/B tests. Without
+/// to the AP200 value or off, for one-at-a-time A/B tests (T-012). Without
 /// `--ab` this is exactly `TOPSCAN_PROFILE`.
-fn topscan_ab_profile(args: &[String]) -> Result<vcibridge::backend::ap200::DeviceProfile, String> {
-    use vcibridge::backend::ap200::{AP200_PROFILE, TOPSCAN_PROFILE};
+fn topscan_ab_profile(args: &[String]) -> Result<vcibridge::backend::j2534_rpc::DeviceProfile, String> {
+    use vcibridge::backend::j2534_rpc::{AP200_PROFILE, TOPSCAN_PROFILE};
     let mut p = TOPSCAN_PROFILE.clone();
     let Some(i) = args.iter().position(|a| a == "--ab") else {
         return Ok(p);
@@ -412,7 +570,7 @@ fn topscan_ab_profile(args: &[String]) -> Result<vcibridge::backend::ap200::Devi
         match k {
             "simplehdr" => p.simple_write_header = on,
             "postconnect" => match v {
-                "none" => p.post_connect = vcibridge::backend::ap200::no_post_connect,
+                "none" => p.post_connect = vcibridge::backend::j2534_rpc::no_post_connect,
                 "ap200" => p.post_connect = AP200_PROFILE.post_connect,
                 _ => return Err(format!("postconnect=none|ap200, got '{v}'")),
             },
@@ -423,4 +581,23 @@ fn topscan_ab_profile(args: &[String]) -> Result<vcibridge::backend::ap200::Devi
     }
     println!("A/B profile override: {spec}");
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_json_reports_mock_capabilities() {
+        vcibridge::engine::term();
+        vcibridge::engine::install_backend(Box::new(vcibridge::backend::mock::MockBackend::new()));
+        let (code, obj) = probe_capabilities_json("mock");
+        assert_eq!(code, 0);
+        let reparsed = vcibridge::json::parse(&obj.to_pretty()).unwrap();
+        assert_eq!(reparsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(reparsed.get("adapter").and_then(|v| v.as_str()), Some("mock"));
+        assert_eq!(reparsed.get("can_fd").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(reparsed.get("pin_mux_mask").and_then(|v| v.as_str()), Some("0x7FE77FE7"));
+        assert!(!reparsed.get("protocols").and_then(|v| v.as_arr()).unwrap().is_empty());
+    }
 }

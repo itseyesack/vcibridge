@@ -48,6 +48,24 @@ object VciCore {
     /** Serve a pass-thru session on [fd] (takes ownership); 0 or ERR_DEVICE_IN_USE. */
     @JvmStatic external fun serveSession(fd: Int, client: String, packageName: String): Int
 
+    /** Serve a pass-thru session resolving persona from [autoMatch] and optional [manualPersona]. */
+    @JvmStatic external fun serveSessionWithPersona(
+        fd: Int,
+        client: String,
+        packageName: String,
+        autoMatch: Boolean,
+        manualPersona: String?,
+    ): Int
+
+    /** Built-in personas, one `id\tlabel` line per entry. */
+    @JvmStatic external fun availablePersonas(): String
+
+    /** Active persona ID (e.g. `standard-j2534-2`). */
+    @JvmStatic external fun activePersona(): String
+
+    /** Live J2534 protocol IDs supported by the currently attached adapter. */
+    @JvmStatic external fun supportedProtocols(): IntArray
+
     /** The app using the active pass-thru session, or null. */
     @JvmStatic external fun sessionClient(): String?
 

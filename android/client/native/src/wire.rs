@@ -63,6 +63,8 @@ pub mod ioctl {
     pub const READ_PROG_VOLTAGE: u32 = 0x0E;
     pub const SW_CAN_HS: u32 = 0x8000;
     pub const SW_CAN_NS: u32 = 0x8001;
+    pub const GET_DEVICE_INFO: u32 = 0x800C;
+    pub const GET_PROTOCOL_INFO: u32 = 0x800D;
 }
 
 /// Shape of an ioctl's input or output parameter.
@@ -77,6 +79,8 @@ pub enum Shape {
     Msg,
     /// `unsigned long` out-value
     U32,
+    /// J2534-2 `SPARAM_LIST` (`Parameter, Value, Supported` triples)
+    ParamList,
 }
 
 /// `(input, output)` shapes for a known ioctl, `None` for an unknown one.
@@ -93,6 +97,7 @@ pub fn ioctl_shapes(id: u32) -> Option<(Shape, Shape)> {
         CLEAR_TX_BUFFER | CLEAR_RX_BUFFER | CLEAR_PERIODIC_MSGS | CLEAR_MSG_FILTERS
         | CLEAR_FUNCT_MSG_LOOKUP_TABLE | SW_CAN_HS | SW_CAN_NS => (Shape::None, Shape::None),
         ADD_TO_FUNCT_MSG_LOOKUP_TABLE | DELETE_FROM_FUNCT_MSG_LOOKUP_TABLE => (Shape::Bytes, Shape::None),
+        GET_DEVICE_INFO | GET_PROTOCOL_INFO => (Shape::ParamList, Shape::ParamList),
         _ => return None,
     })
 }
@@ -116,6 +121,8 @@ pub enum Param {
     Bytes(Vec<u8>),
     Msg(WireMsg),
     U32(u32),
+    /// `(Parameter, Value, Supported)` triples (`SPARAM_LIST`).
+    ParamList(Vec<(u32, u32, u32)>),
 }
 
 /// Malformed or truncated body.
@@ -177,6 +184,13 @@ impl Writer {
             Param::Bytes(b) => self.u8(2).bytes(b),
             Param::Msg(m) => self.u8(3).msg(m),
             Param::U32(v) => self.u8(4).u32(*v),
+            Param::ParamList(l) => {
+                self.u8(5).u32(l.len() as u32);
+                for (p, v, s) in l {
+                    self.u32(*p).u32(*v).u32(*s);
+                }
+                self
+            }
         }
     }
 }
@@ -244,6 +258,17 @@ impl<'a> Reader<'a> {
             2 => Param::Bytes(self.bytes()?),
             3 => Param::Msg(self.msg()?),
             4 => Param::U32(self.u32()?),
+            5 => {
+                let n = self.u32()? as usize;
+                if n > 4096 {
+                    return Err(WireError);
+                }
+                let mut l = Vec::with_capacity(n);
+                for _ in 0..n {
+                    l.push((self.u32()?, self.u32()?, self.u32()?));
+                }
+                Param::ParamList(l)
+            }
             _ => return Err(WireError),
         })
     }

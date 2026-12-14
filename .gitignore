@@ -32,3 +32,4 @@ android/client/src/main/jniLibs/
 capture/
 *.btsnoop
 *.log
+*.profraw

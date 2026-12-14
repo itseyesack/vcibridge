@@ -36,10 +36,11 @@
 pub const J2534_MSG_DATA_MAX: usize = 4128;
 
 /// Maximum length, in bytes including NUL, of the version strings returned by
-/// [`PassThruReadVersion`]. The spec fixes these at 8, 8 and 12 characters.
-pub const FIRMWARE_VERSION_MAX: usize = 8;
-pub const DLL_VERSION_MAX: usize = 8;
-pub const API_VERSION_MAX: usize = 12;
+/// [`PassThruReadVersion`]. SAE J2534-1 requires callers to supply 80-byte
+/// buffers (`MAX_VER_LEN = 80`).
+pub const FIRMWARE_VERSION_MAX: usize = 80;
+pub const DLL_VERSION_MAX: usize = 80;
+pub const API_VERSION_MAX: usize = 80;
 /// Maximum length, including NUL, of the [`PassThruGetLastError`] buffer.
 pub const ERROR_DESCRIPTION_MAX: usize = 80;
 
@@ -58,7 +59,8 @@ pub mod protocol {
     pub const SCI_B_ENGINE: u32 = 0x09;
     pub const SCI_B_TRANS: u32 = 0x0A;
 
-    // J2534-2 pin-switched protocol IDs:
+    // J2534-2 pin-switched protocol IDs (confirmed across Autel AP2500 SRAM
+    // table `0x20000034`, TopScan V1.63 `0x0803BC96`, and `libpassthru.so`):
     pub const J1850VPW_PS: u32 = 0x8000;
     pub const J1850PWM_PS: u32 = 0x8001;
     pub const ISO9141_PS: u32 = 0x8002;
@@ -273,7 +275,7 @@ pub mod config {
     pub const FD_ISO15765_TX_DATA_LENGTH: u32 = 0x805D;
     /// High-Speed / CAN FD termination resistor (`0` = off, `2`/`3` = enabled).
     pub const HS_CAN_TERMINATION: u32 = 0x805E;
-    /// Alternate vendor IDs for CAN FD config parameters (TopScan).
+    /// Alternate vendor IDs for CAN FD config parameters (`TopScan V1.63` `0x08041F8E`).
     pub const CAN_FD_DATA_PHASE_RATE: u32 = 0x1_0010;
     pub const CAN_FD_TC_DATA_LENGTH: u32 = 0x1_0011;
     pub const CAN_FD_TERMINATION: u32 = 0x1_0012;
@@ -347,9 +349,9 @@ pub mod tx_flags {
     /// Wait for P3_MIN before transmitting.
     pub const WAIT_P3_MIN_ONLY: u32 = 0x0000_0200;
     pub const SW_CAN_HV_TX: u32 = 0x0000_0400;
-    /// CAN FD bit-rate switch (BRS).
+    /// CAN FD bit-rate switch (BRS, verified at `0x08036352`).
     pub const CAN_FD_BRS: u32 = 0x0008_0000;
-    /// CAN FD frame format (FDF).
+    /// CAN FD frame format (FDF, verified at `0x080362F4`).
     pub const CAN_FD_FORMAT: u32 = 0x0010_0000;
     /// SCI: apply programming voltage after transmitting.
     pub const SCI_TX_VOLTAGE: u32 = 0x0080_0000;
@@ -439,6 +441,75 @@ pub struct SCONFIG_LIST {
     pub ConfigPtr: *mut SCONFIG,
 }
 
+/// Parameter IDs for `PassThruIoctl(DeviceID, GET_DEVICE_INFO = 0x800C)`.
+///
+/// Provenance note (audit M-6): `0x0001..=0x0014` follow common J2534-2 device
+/// capability parameters; `0x0016..=0x0020` are VCI Bridge extended capability
+/// IDs pending cross-verification against official SAE J2534-2 headers.
+pub mod device_info {
+    pub const SERIAL_NUMBER: u32 = 0x0001;
+    pub const TWISTED_PAIR: u32 = 0x0002;
+    pub const ISO15765_MAX_CHANNELS: u32 = 0x0003;
+    pub const CAN_MAX_CHANNELS: u32 = 0x0004;
+    pub const J1850PWM_MAX_CHANNELS: u32 = 0x0005;
+    pub const J1850VPW_MAX_CHANNELS: u32 = 0x0006;
+    pub const ISO9141_MAX_CHANNELS: u32 = 0x0007;
+    pub const ISO14230_MAX_CHANNELS: u32 = 0x0008;
+    pub const SCI_A_ENGINE_MAX_CHANNELS: u32 = 0x0009;
+    pub const SCI_A_TRANS_MAX_CHANNELS: u32 = 0x000A;
+    pub const SCI_B_ENGINE_MAX_CHANNELS: u32 = 0x000B;
+    pub const SCI_B_TRANS_MAX_CHANNELS: u32 = 0x000C;
+    pub const NON_VOLATILE_STORE_1: u32 = 0x000D;
+    pub const SHORT_TO_GROUND_J1962: u32 = 0x0013;
+    pub const PROG_VOLTAGE_J1962: u32 = 0x0014;
+    // Extended VCI Bridge capability IDs (not SAE-normative):
+    pub const CAN_PS_MAX_CHANNELS: u32 = 0x0016;
+    pub const ISO15765_PS_MAX_CHANNELS: u32 = 0x0017;
+    pub const SW_CAN_PS_MAX_CHANNELS: u32 = 0x0018;
+    pub const SW_ISO15765_PS_MAX_CHANNELS: u32 = 0x0019;
+    pub const FT_CAN_PS_MAX_CHANNELS: u32 = 0x001A;
+    pub const FT_ISO15765_PS_MAX_CHANNELS: u32 = 0x001B;
+    pub const FD_CAN_PS_MAX_CHANNELS: u32 = 0x001C;
+    pub const FD_ISO15765_PS_MAX_CHANNELS: u32 = 0x001D;
+    pub const ISO9141_PS_MAX_CHANNELS: u32 = 0x001E;
+    pub const ISO14230_PS_MAX_CHANNELS: u32 = 0x001F;
+    /// Bitmask of physically routable J1962 pins (e.g. `0x7FE7_7FE7` for 13 pins).
+    pub const J1962_PIN_MUX_MASK: u32 = 0x0020;
+}
+
+/// Parameter IDs for `PassThruIoctl(DeviceID|ChannelID, GET_PROTOCOL_INFO = 0x800D)`.
+///
+/// Provenance note (audit M-6): VCI Bridge draft IDs pending cross-verification
+/// against official SAE J2534-2 protocol-info headers.
+pub mod protocol_info {
+    pub const MAX_RX_BUFFER_SIZE: u32 = 0x0001;
+    pub const MAX_PASS_FILTERS: u32 = 0x0002;
+    pub const MAX_BLOCK_FILTERS: u32 = 0x0003;
+    pub const MAX_FLOW_CONTROL_FILTERS: u32 = 0x0004;
+    pub const MAX_PERIODIC_MSGS: u32 = 0x0005;
+    pub const MAX_MSG_LENGTH: u32 = 0x0006;
+    pub const MIN_MSG_LENGTH: u32 = 0x0007;
+    pub const CAN_FD_SUPPORTED: u32 = 0x0008;
+    pub const J1962_PINS_SUPPORTED: u32 = 0x0009;
+}
+
+/// ABI-compatible with J2534-2 `SPARAM` (used by `GET_DEVICE_INFO` / `GET_PROTOCOL_INFO`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SPARAM {
+    pub Parameter: u32,
+    pub Value: u32,
+    pub Supported: u32,
+}
+
+/// ABI-compatible with J2534-2 `SPARAM_LIST`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SPARAM_LIST {
+    pub NumOfParams: u32,
+    pub ParamPtr: *mut SPARAM,
+}
+
 /// ABI-compatible with `SBYTE_ARRAY`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -462,5 +533,7 @@ const _: () = {
     assert!(core::mem::offset_of!(PASSTHRU_MSG, Data) == 24);
     assert!(core::mem::size_of::<SCONFIG>() == 8);
     assert!(core::mem::size_of::<SCONFIG_LIST>() == 16);
+    assert!(core::mem::size_of::<SPARAM>() == 12);
+    assert!(core::mem::size_of::<SPARAM_LIST>() == 16);
     assert!(core::mem::size_of::<SBYTE_ARRAY>() == 16);
 };

@@ -7,18 +7,18 @@
 //!   open continuously with a background `READ_VBATT` keepalive so the AP200 never drops
 //!   its non-persistent SSP (`UNAUTH_COMB`) link key between ECU modules in DAS/Xentry.
 //! * Exposes a fast localhost J2534 RPC bridge on `127.0.0.1:25340` (`DEFAULT_DAEMON_ADDR`)
-//!   that `Ap200Backend` automatically connects to in `<1 ms`.
+//!   that `J2534RpcBackend` automatically connects to in `<1 ms`.
 //! * Supports live **Electronic Pin Multiplexer Override (`J1962_PINS = 0x8001`)** so legacy
 //!   J2534-1 tools can talk to Mercedes Sprinter / W211 K-line modules on Pins 1, 3, 7, 8,
 //!   9, 11, 12, 13 or CAN on Pins 6 & 14.
 //! * Serves a zero-dependency interactive Web GUI + JSON API on `http://127.0.0.1:25341`.
 
-use vcibridge::backend::ap200::{
+use vcibridge::backend::j2534_rpc::{
     self, cmd, decode_wire_msg, encode_rpc, encode_wire_msg, kind, Decoder, DeviceProfile, Frame,
     WireSpec, DEFAULT_DAEMON_ADDR, DEVICE_CHANNEL, AP200_PROFILE,
 };
 #[cfg(target_os = "macos")]
-use vcibridge::backend::ap200::rfcomm;
+use vcibridge::backend::j2534_rpc::rfcomm;
 use vcibridge::backend::Msg;
 #[path = "../manager_settings.rs"]
 mod settings;
@@ -55,6 +55,7 @@ struct LogEntry {
 enum LinkMode {
     Disconnected,
     MockBench,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Serial {
         port: serial2::SerialPort,
         dec: Decoder,
@@ -123,7 +124,7 @@ fn load_adapters() -> Vec<AdapterInfo> {
             }
         };
         let kind = rec("kind");
-        let kind: &'static str = ap200::profile_by_name(&kind).unwrap_or(&AP200_PROFILE).name;
+        let kind: &'static str = j2534_rpc::profile_by_name(&kind).unwrap_or(&AP200_PROFILE).name;
         out.push(AdapterInfo {
             kind,
             name: rec("name"),
@@ -142,17 +143,19 @@ fn load_adapters() -> Vec<AdapterInfo> {
 /// Kind id -> profile. The only place a kind maps to anything; everything
 /// else asks the profile (docs/MANAGER_OPTIONS.md).
 fn profile_for(kind: &'static str) -> &'static DeviceProfile {
-    ap200::profile_by_name(kind).unwrap_or(&AP200_PROFILE)
+    j2534_rpc::profile_by_name(kind).unwrap_or(&AP200_PROFILE)
 }
 
 
 fn caps_of(profile: &DeviceProfile) -> String {
-    profile
-        .protocols
-        .iter()
-        .map(|p| proto_name(*p))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out: Vec<&'static str> = Vec::new();
+    for p in profile.protocols {
+        let name = proto_name(*p);
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.join(", ")
 }
 
 struct ManagerState {
@@ -188,6 +191,13 @@ struct ManagerState {
     /// Per-user settings (settings.json): global options, last adapter, and
     /// per-adapter options. The adapter inventory above is persisted there.
     settings: settings::Settings,
+    /// Active profile catalog (built-in baseline + optional local/remote overlays).
+    catalog: vcibridge::profiles::ProfileCatalog,
+    /// Non-fatal warnings from loading local profile overlay JSON files.
+    catalog_warnings: Vec<String>,
+    /// Monotonic link generation incremented on connect/disconnect/drop so
+    /// `sync_engine_backend` knows when to reinstall the single engine backend.
+    link_gen: u64,
     /// Options currently forced by a command-line flag or env var:
     /// (option key, source). Reported by /api/options.
     overrides: Vec<(&'static str, String)>,
@@ -195,13 +205,17 @@ struct ManagerState {
 
 impl ManagerState {
     fn new(port_path: String, bt_mac: String, settings: settings::Settings) -> Self {
+        let (catalog, catalog_warnings) = match settings::settings_dir() {
+            Some(dir) => vcibridge::profiles::ProfileCatalog::load_with_overlays(&dir),
+            None => (vcibridge::profiles::ProfileCatalog::builtin(), Vec::new()),
+        };
         ManagerState {
             spec: WireSpec::default(),
             mode: LinkMode::Disconnected,
             bt_mac,
             port_path,
             firmware_version: "V2.06".into(),
-            serial_number: ap200::device_serial(),
+            serial_number: j2534_rpc::device_serial(),
             status_banner: String::new(),
             vbatt_mv: 0,
             active_channel: None,
@@ -222,6 +236,9 @@ impl ManagerState {
             active_kind: "",
             adapters: settings.adapters.iter().map(info_from_record).collect(),
             settings,
+            catalog,
+            catalog_warnings,
+            link_gen: 0,
             overrides: Vec::new(),
         }
     }
@@ -285,6 +302,7 @@ impl ManagerState {
 
     fn connect_mock(&mut self) {
         self.mode = LinkMode::MockBench;
+        self.link_gen = self.link_gen.wrapping_add(1);
         self.firmware_version = "V2.06".into();
         self.vbatt_mv = 13882;
         self.consecutive_hw_timeouts = 0;
@@ -294,13 +312,14 @@ impl ManagerState {
             "SYS",
             "MOCK_OPEN".into(),
             "DEVICE".into(),
-            "Connected to simulated AP200 (W211 OM648 + Sprinter bench ECU)".into(),
+            "Connected to Bench Simulator (simulated OBD-II / UDS ECU)".into(),
             &[],
         );
     }
 
     /// Discover any nearby `AP-*` Bluetooth VCI, perform initial SSP pairing,
     /// and resolve its OS serial port (`/dev/cu.AP-...`, `COMx`, or `/dev/rfcomm0`).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn discover_and_pair_bluetooth(&mut self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
@@ -349,8 +368,8 @@ impl ManagerState {
                 }
             }
             let mac = self.bt_mac.clone();
-            // No `--unpair` first: on macOS it can be deferred, complete
-            // after the new `--pair`, and wipe it. Pair only if
+            // No `--unpair` first: on current macOS it's deferred, completes
+            // after the new `--pair`, and wipes it (ISSUES I-014). Pair only if
             // the device isn't paired already.
             if bt_is_paired(blueutil, &mac) {
                 self.status_banner = format!("Already paired {} ({mac})", self.serial_number);
@@ -450,34 +469,36 @@ impl ManagerState {
         self.save_settings();
     }
 
-    /// Refresh the inventory from the OS: macOS paired Bluetooth devices are
-    /// matched against every profile's name hints; serial ports are matched
-    /// against the AP200 / TopScan tty hints. Adapters found now get their
-    /// `last_seen` bumped; the inventory survives restarts.
+    /// Refresh the inventory from the OS (fast, paired/cached devices only).
     fn scan_adapters(&mut self) {
+        #[cfg(target_os = "macos")]
+        let bt = rfcomm::paired_devices();
+        #[cfg(target_os = "windows")]
+        let bt = win32_bt::paired_devices();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let bt: Vec<(String, String)> = Vec::new();
+        self.scan_adapters_with_bt(bt);
+    }
+
+    /// Merge discovered Bluetooth `(mac, name)` pairs and local serial ports
+    /// into the persistent adapter inventory.
+    fn scan_adapters_with_bt(&mut self, bt_devices: Vec<(String, String)>) {
         let mut found: Vec<AdapterInfo> = Vec::new();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            #[cfg(target_os = "macos")]
-            let paired = rfcomm::paired_devices();
-            #[cfg(target_os = "windows")]
-            let paired = win32_bt::paired_devices();
-            for (mac, name) in paired {
-                let Some(kind) = classify_bt_name(&name) else {
-                    continue;
-                };
-                let known = self.adapters.iter().find(|x| x.mac == mac);
-                found.push(AdapterInfo {
-                    kind,
-                    name: name.clone(),
-                    mac: mac.clone(),
-                    port: known.map(|x| x.port.clone()).unwrap_or_default(),
-                    fw: known.map(|x| x.fw.clone()).unwrap_or_default(),
-                    serial: known.map(|x| x.serial.clone()).unwrap_or_default(),
-                    caps: caps_of(profile_for(kind)),
-                    last_seen_ms: 0,
-                });
-            }
+        for (mac, name) in bt_devices {
+            let Some(kind) = classify_bt_name(&name) else {
+                continue;
+            };
+            let known = self.adapters.iter().find(|x| mac_norm(&x.mac) == mac_norm(&mac));
+            found.push(AdapterInfo {
+                kind,
+                name: name.clone(),
+                mac: mac.clone(),
+                port: known.map(|x| x.port.clone()).unwrap_or_default(),
+                fw: known.map(|x| x.fw.clone()).unwrap_or_default(),
+                serial: known.map(|x| x.serial.clone()).unwrap_or_default(),
+                caps: caps_of(profile_for(kind)),
+                last_seen_ms: 0,
+            });
         }
         // Serial (cable / SPP tty) presence, both hint sets.
         if let Ok(ports) = serial2::SerialPort::available_ports() {
@@ -545,7 +566,7 @@ impl ManagerState {
         self.firmware_version = profile.fw_version_hint.to_string();
         let res = (|| {
             // macOS: native RFCOMM for every adapter (shared path; the
-            // /dev/cu ttys are phantom or unreliable).
+            // /dev/cu ttys are phantom or unreliable, FINDINGS F-035/F-042).
             #[cfg(target_os = "macos")]
             if !a.mac.is_empty() {
                 self.ensure_paired(&a.mac)?;
@@ -569,18 +590,25 @@ impl ManagerState {
         res
     }
 
-    /// macOS native RFCOMM connect, the same for every adapter (AP200,
-    /// AP2500, and TopScan). No tty is opened first.
+    /// macOS native RFCOMM connect, the same for every adapter (AP200 and
+    /// TopScan). No tty is opened first (FINDINGS F-042).
     #[cfg(target_os = "macos")]
     fn connect_rfcomm(&mut self, a: &AdapterInfo) -> Result<(), String> {
         self.mode = LinkMode::Disconnected;
+        let profile = self.profile;
         // IOBluetooth's deviceWithAddress: wants colon-separated addresses.
-        let mac = if a.mac.is_empty() {
+        let discovered_mac = if a.mac.is_empty() {
+            j2534_rpc::discover_macos_macs_for_profile(profile)
+                .into_iter()
+                .next()
+        } else {
             None
+        };
+        let mac = if a.mac.is_empty() {
+            discovered_mac.as_ref().map(|m| m.replace('-', ":"))
         } else {
             Some(a.mac.replace('-', ":"))
         };
-        let profile = self.profile;
         let link = rfcomm::open(mac, None, profile.bt_hints, self.spec.clone())
             .map_err(|e| {
                 let msg = format!("RFCOMM connect failed: {e}");
@@ -589,7 +617,7 @@ impl ManagerState {
                 msg
             })?;
         self.bt_mac = if a.mac.is_empty() {
-            rfcomm::discover(profile.bt_hints).unwrap_or_default()
+            discovered_mac.unwrap_or_default()
         } else {
             a.mac.clone()
         };
@@ -600,11 +628,12 @@ impl ManagerState {
     }
 
     /// Shared post-connect step for every adapter and platform: Open (retried
-    /// once because the AP200 ignores the first frame right after connecting),
-    /// ReadVersion (adapter detection from the version string, the same rule
-    /// as the backend, plus the TopScan bootloader check), VBATT, then record
-    /// and log.
+    /// once: the AP200 ignores the first frame after connecting, FINDINGS
+    /// F-034), ReadVersion (adapter detection from the version string, the
+    /// same rule as the backend, and the TopScan bootloader check), VBATT,
+    /// then record and log.
     fn after_link_open(&mut self, a: &AdapterInfo, how: &str) -> Result<(), String> {
+        self.link_gen = self.link_gen.wrapping_add(1);
         let handshake = self.profile.open_handshake;
         if self
             .send_internal_rpc(DEVICE_CHANNEL, kind::J2534, cmd::OPEN, &handshake)
@@ -614,7 +643,7 @@ impl ManagerState {
         }
         let mut kind_now = a.kind;
         // Up to 4 attempts, like the backend's open(): the AP200 can ignore
-        // frames for a moment right after a (re)connect.
+        // frames for a moment right after a (re)connect (FINDINGS F-034).
         let mut ver = self.send_internal_rpc(DEVICE_CHANNEL, kind::J2534, cmd::READ_VERSION, &[]);
         for _ in 0..3 {
             if ver.is_ok() {
@@ -630,7 +659,7 @@ impl ManagerState {
                     .position(|&b| b == 0)
                     .unwrap_or(ver_frame.payload.len());
                 let ver_str = String::from_utf8_lossy(&ver_frame.payload[..nul]).into_owned();
-                if let Some(p) = ap200::detect_profile(&ver_str) {
+                if let Some(p) = j2534_rpc::detect_profile(&ver_str) {
                     if p.name != self.profile.name {
                         kind_now = p.name;
                         self.profile = profile_for(kind_now);
@@ -641,7 +670,7 @@ impl ManagerState {
                     let mac = self.bt_mac.clone();
                     self.disconnect();
                     self.set_fw_state(&mac, "bootloader");
-                    let msg = "adapter is in bootloader mode — restore application firmware with the vendor app before connecting";
+                    let msg = "adapter is stuck in its bootloader — see docs/TOPSCAN_FIRMWARE_RESTORE.md";
                     self.status_banner = msg.into();
                     self.push_log("SYS", "BOOTLOADER".into(), "DEVICE".into(), msg.into(), &[]);
                     return Err(msg.into());
@@ -722,8 +751,8 @@ impl ManagerState {
         Ok(())
     }
 
-    /// Windows Winsock RFCOMM connect for any adapter. Pairings are preserved
-    /// across failed attempts.
+    /// Windows Winsock RFCOMM connect for any adapter. The AP200 keeps its
+    /// clear-stale-pairing retry; the TopScan never gets it (ISSUES I-001).
     #[cfg(target_os = "windows")]
     fn connect_win_rfcomm(&mut self, a: &AdapterInfo) -> Result<(), String> {
         self.mode = LinkMode::Disconnected;
@@ -771,6 +800,10 @@ impl ManagerState {
             self.mode = LinkMode::Disconnected;
             match win32_bt::connect_rfcomm_ap200(&self.bt_mac, do_bt_pair) {
                 Ok((sock, dev_name, mac_hex)) => {
+                    let kind = classify_bt_name(&dev_name).unwrap_or(AP200_PROFILE.name);
+                    let prof = profile_for(kind);
+                    self.profile = prof;
+                    self.active_kind = prof.name;
                     self.bt_mac = mac_hex.clone();
                     if let Some(sn) = dev_name.strip_prefix("AP-") {
                         self.serial_number = sn.to_string();
@@ -784,13 +817,13 @@ impl ManagerState {
                     // Shared post-connect step (Open retry, ReadVersion with
                     // adapter detection, VBATT, record, log).
                     let a = AdapterInfo {
-                        kind: AP200_PROFILE.name,
+                        kind: prof.name,
                         name: dev_name,
                         mac: mac_hex,
                         port: self.port_path.clone(),
                         fw: String::new(),
                         serial: self.serial_number.clone(),
-                        caps: caps_of(&AP200_PROFILE),
+                        caps: caps_of(prof),
                         last_seen_ms: 0,
                     };
                     return self.after_link_open(&a, "Winsock RFCOMM");
@@ -803,10 +836,13 @@ impl ManagerState {
             }
         }
 
+        #[cfg(not(target_os = "windows"))]
+        {
         if do_bt_pair {
             self.discover_and_pair_bluetooth()?;
         }
-        // macOS: connect over native RFCOMM rather than the /dev/cu tty.
+        // macOS: connect over native RFCOMM rather than the /dev/cu tty
+        // (shared with the TopScan; FINDINGS F-035, ISSUES I-016).
         #[cfg(target_os = "macos")]
         {
             if self.bt_mac.is_empty() && !do_bt_pair {
@@ -855,7 +891,7 @@ impl ManagerState {
         }
         // No explicit VCIBRIDGE_PORT: auto-discover the SPP tty by name.
         if self.port_path.is_empty() {
-            match ap200::port_path() {
+            match j2534_rpc::port_path() {
                 Some(p) => self.port_path = p.to_string_lossy().into_owned(),
                 None => {
                     let msg = "no AP200 serial port found: pair the device, then set \
@@ -935,10 +971,12 @@ impl ManagerState {
             &[],
         );
         Ok(())
+        }
     }
 
     fn disconnect(&mut self) {
         self.mode = LinkMode::Disconnected;
+        self.link_gen = self.link_gen.wrapping_add(1);
         self.active_channel = None;
         self.active_kind = "";
         self.profile = &AP200_PROFILE;
@@ -955,6 +993,7 @@ impl ManagerState {
 
     fn drop_lost_link(&mut self, reason: &str) {
         self.mode = LinkMode::Disconnected;
+        self.link_gen = self.link_gen.wrapping_add(1);
         self.active_channel = None;
         self.active_kind = "";
         self.profile = &AP200_PROFILE;
@@ -1028,33 +1067,40 @@ impl ManagerState {
         }
         if let Some(p) = pins {
             self.active_pins = p;
-            if let Some(ch) = self.active_channel.filter(|_| self.profile.pin_mux) {
-                let target = p & 0xFFFF;
-                if self.profile.remux_reopens_channel {
-                    if self.active_channel_pinned != Some(target) {
-                        if self.active_channel_pinned.is_some() {
-                            let ps_proto = ap200::wire_protocol_id_ps(self.active_protocol);
-                            let mut conn = [0u8; 12];
-                            conn[0..4].copy_from_slice(&ps_proto.to_le_bytes());
-                            conn[4..8].copy_from_slice(&self.active_flags.to_le_bytes());
-                            conn[8..12].copy_from_slice(&self.active_baud.to_le_bytes());
-                            let _ = self.send_internal_rpc(ch, kind::J2534, cmd::DISCONNECT, &[]);
-                            let _ = self.send_internal_rpc(ch, kind::J2534, cmd::CONNECT, &conn);
-                            self.active_protocol = ps_proto;
-                            self.active_channel_pinned = None;
+            // In legacy raw-RPC mode (when no unified engine backend is active),
+            // forward the pin override straight onto the active channel. When
+            // the unified engine backend is active, callers invoke
+            // `vcibridge::engine::set_pin_override` after releasing ManagerState
+            // so `J2534RpcBackend::set_config` keeps channel state in sync (T-079, I-042).
+            if !vcibridge::engine::has_backend() {
+                if let Some(ch) = self.active_channel.filter(|_| self.profile.pin_mux) {
+                    let target = p & 0xFFFF;
+                    if self.profile.remux_reopens_channel {
+                        if self.active_channel_pinned != Some(target) {
+                            if self.active_channel_pinned.is_some() {
+                                let ps_proto = j2534_rpc::wire_protocol_id_ps(self.active_protocol);
+                                let mut conn = [0u8; 12];
+                                conn[0..4].copy_from_slice(&ps_proto.to_le_bytes());
+                                conn[4..8].copy_from_slice(&self.active_flags.to_le_bytes());
+                                conn[8..12].copy_from_slice(&self.active_baud.to_le_bytes());
+                                let _ = self.send_internal_rpc(ch, kind::J2534, cmd::DISCONNECT, &[]);
+                                let _ = self.send_internal_rpc(ch, kind::J2534, cmd::CONNECT, &conn);
+                                self.active_protocol = ps_proto;
+                                self.active_channel_pinned = None;
+                            }
+                            let mut cfg = [0u8; 12];
+                            cfg[0..4].copy_from_slice(&1u32.to_le_bytes());
+                            cfg[4..8].copy_from_slice(&j2534_spec::config::J1962_PINS.to_le_bytes());
+                            cfg[8..12].copy_from_slice(&target.to_le_bytes());
+                            let _ = self.send_internal_rpc(ch, kind::IOCTL, cmd::IOCTL_SET_CONFIG, &cfg);
                         }
+                    } else {
                         let mut cfg = [0u8; 12];
                         cfg[0..4].copy_from_slice(&1u32.to_le_bytes());
                         cfg[4..8].copy_from_slice(&j2534_spec::config::J1962_PINS.to_le_bytes());
-                        cfg[8..12].copy_from_slice(&target.to_le_bytes());
+                        cfg[8..12].copy_from_slice(&(0xFFFF_0000 | target).to_le_bytes());
                         let _ = self.send_internal_rpc(ch, kind::IOCTL, cmd::IOCTL_SET_CONFIG, &cfg);
                     }
-                } else {
-                    let mut cfg = [0u8; 12];
-                    cfg[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    cfg[4..8].copy_from_slice(&j2534_spec::config::J1962_PINS.to_le_bytes());
-                    cfg[8..12].copy_from_slice(&(0xFFFF_0000 | target).to_le_bytes());
-                    let _ = self.send_internal_rpc(ch, kind::IOCTL, cmd::IOCTL_SET_CONFIG, &cfg);
                 }
             }
             self.push_log(
@@ -1093,8 +1139,8 @@ impl ManagerState {
         }
 
         // Firmware update commands never reach an adapter, whoever sends
-        // them. The client gets no reply.
-        if ap200::is_firmware_command(req.kind_or_status, req.opcode) {
+        // them (FINDINGS F-009, F-048). The client gets no reply.
+        if j2534_rpc::is_firmware_command(req.kind_or_status, req.opcode) {
             let msg = format!(
                 "refused a firmware command from a client (kind {}, opcode 0x{:X}); this driver never sends them",
                 req.kind_or_status, req.opcode
@@ -1131,7 +1177,7 @@ impl ManagerState {
             let baud = u32::from_le_bytes(req.payload[8..12].try_into().unwrap());
             if from_client && self.profile.pin_mux && self.profile.remux_reopens_channel {
                 if let Some(ovr) = self.pin_override {
-                    proto = ap200::wire_protocol_id_ps(proto);
+                    proto = j2534_rpc::wire_protocol_id_ps(proto);
                     effective_req.payload[0..4].copy_from_slice(&proto.to_le_bytes());
                     post_connect_override_pins = Some(ovr & 0xFFFF);
                 }
@@ -1157,7 +1203,7 @@ impl ManagerState {
                 self.active_pins = ovr;
             } else if let Some(p) = self.active_channel_pinned {
                 self.active_pins = p;
-            } else if let Some(def_pins) = ap200::default_j1962_pins(proto) {
+            } else if let Some(def_pins) = j2534_rpc::default_j1962_pins(proto) {
                 self.active_pins = def_pins;
             }
         } else if req.kind_or_status == kind::J2534 && req.opcode == cmd::DISCONNECT {
@@ -1181,7 +1227,7 @@ impl ManagerState {
                         let actual_pins = self.pin_override.unwrap_or(val & 0xFFFF);
                         self.active_pins = actual_pins;
                         let wire_pins = if self.profile.pin_mux && !self.profile.remux_reopens_channel {
-                            // Autel crossbar: upper word `0xFFFF_0000`
+                            // Autel (`0x08024FF4`, FINDINGS F-060): upper word `0xFFFF_0000`
                             // clears previously bound pins in-place.
                             0xFFFF_0000 | (actual_pins & 0xFFFF)
                         } else if self.pin_override.is_some() {
@@ -1287,7 +1333,7 @@ impl ManagerState {
                     return Err(HwErr::Lost("RFCOMM channel closed".into()));
                 }
                 // One request at a time (state lock): anything still queued
-                // is an orphaned late reply. Drop it.
+                // is an orphaned late reply. Drop it (ISSUES I-002).
                 link.rx.lock().unwrap().clear();
                 link.tx
                     .send(raw_tx)
@@ -1473,9 +1519,9 @@ fn describe_pins(pins: u32) -> String {
         0x0100 => "Pin 1 (Single-Wire CAN)".into(),
         0x070F => "Pin 7 (K-Line) + Pin 15 (L-Line)".into(),
         0x0700 => "Pin 7 (Engine K-Line)".into(),
-        0x0B00 => "Pin 11 (Sprinter ESP/ABS K-Line)".into(),
-        0x0C00 => "Pin 12 (Sprinter Airbag K-Line)".into(),
-        0x0D00 => "Pin 13 (Sprinter EWM/WSP K-Line)".into(),
+        0x0B00 => "Pin 11 (ESP/ABS K-Line)".into(),
+        0x0C00 => "Pin 12 (Airbag/SRS K-Line)".into(),
+        0x0D00 => "Pin 13 (Shifter/EWM K-Line)".into(),
         _ if lo == 0 => format!("Pin {hi} (Single-Wire)"),
         _ => format!("Pin {hi} + Pin {lo}"),
     }
@@ -1616,6 +1662,212 @@ fn describe_reply(req: &Frame, rep: &Frame) -> String {
     format!("status=OK ({}B)", rep.payload.len())
 }
 
+/// In-process byte-stream pipe feeding `vcibridge::engine`'s single
+/// `J2534RpcBackend` directly through `ManagerState`'s physical link
+/// (macOS RFCOMM, Windows Winsock RFCOMM, or serial) while preserving the
+/// manager's Monitor frame log, VBATT tracking, and dead-link detection (T-079).
+struct ManagerRpcPipe {
+    state: Arc<Mutex<ManagerState>>,
+    spec: WireSpec,
+    dec: Decoder,
+    rx_buf: VecDeque<u8>,
+    dead: bool,
+}
+
+impl ManagerRpcPipe {
+    fn new(state: Arc<Mutex<ManagerState>>) -> Self {
+        let spec = WireSpec::default();
+        ManagerRpcPipe {
+            state,
+            dec: Decoder::new(spec.clone()),
+            spec,
+            rx_buf: VecDeque::with_capacity(4096),
+            dead: false,
+        }
+    }
+}
+
+impl Read for ManagerRpcPipe {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if !self.rx_buf.is_empty() {
+            let n = out.len().min(self.rx_buf.len());
+            for slot in &mut out[..n] {
+                *slot = self.rx_buf.pop_front().unwrap();
+            }
+            return Ok(n);
+        }
+        if self.dead {
+            return Ok(0);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "no reply queued yet",
+        ))
+    }
+}
+
+impl Write for ManagerRpcPipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.dead {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "manager link closed",
+            ));
+        }
+        let frames = self.dec.push(buf);
+        for req in frames {
+            let (rep_opt, disconnected) = {
+                let mut st = self.state.lock().unwrap();
+                // `from_client = false`: pure raw hardware forwarding without
+                // split-brain pin/protocol rewriting (engine owns pin_override).
+                let rep = st.handle_rpc_frame_inner(&req, true, false).ok();
+                (rep, matches!(st.mode, LinkMode::Disconnected))
+            };
+            if let Some(rep) = rep_opt {
+                let raw = encode_rpc(
+                    &self.spec,
+                    rep.req_id,
+                    rep.channel_id,
+                    rep.kind_or_status,
+                    rep.opcode,
+                    &rep.payload,
+                );
+                self.rx_buf.extend(raw);
+            } else if disconnected {
+                self.dead = true;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+static ENGINE_SYNCED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Synchronize `vcibridge::engine`'s single installed backend with
+/// `ManagerState`'s current link mode. Must be called **without** holding the
+/// `ManagerState` mutex so lock ordering stays strictly `engine -> ManagerState`.
+fn sync_engine_backend(state: &Arc<Mutex<ManagerState>>) {
+    let (link_gen, mode_tag, profile, pin_ovr) = {
+        let st = state.lock().unwrap();
+        let tag = match st.mode {
+            LinkMode::Disconnected => 0u8,
+            LinkMode::MockBench => 1u8,
+            _ => 2u8,
+        };
+        (st.link_gen, tag, st.profile.clone(), st.pin_override)
+    };
+    let prev = ENGINE_SYNCED_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if prev == link_gen && (mode_tag == 0 || vcibridge::engine::has_backend()) {
+        vcibridge::engine::set_pin_override(pin_ovr);
+        return;
+    }
+    vcibridge::session::set_server_mode();
+    match mode_tag {
+        0 => {
+            vcibridge::engine::uninstall_backend();
+            vcibridge::engine::set_pin_override(None);
+        }
+        1 => {
+            vcibridge::engine::install_backend(Box::new(
+                vcibridge::backend::mock::MockBackend::new(),
+            ));
+            vcibridge::engine::set_pin_override(pin_ovr);
+        }
+        _ => {
+            let st_clone = state.clone();
+            vcibridge::engine::install_backend(Box::new(
+                j2534_rpc::J2534RpcBackend::with_profile(profile)
+                    .with_io_transport(false, move || Ok(ManagerRpcPipe::new(st_clone.clone()))),
+            ));
+            vcibridge::engine::set_pin_override(pin_ovr);
+        }
+    }
+    ENGINE_SYNCED_GEN.store(link_gen, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Dispatch an incoming `:25340` TCP client:
+/// - `[0x55, 0x55, 0xAA, 0xAA]` magic -> legacy raw AP200 RPC proxy (`handle_rpc_client`),
+/// - anything else -> normalized `passthru::wire` single-state-machine session (`handle_session_client`, T-079).
+fn handle_client(stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut magic = [0u8; 4];
+    loop {
+        match stream.peek(&mut magic) {
+            Ok(n) if n >= 4 => break,
+            Ok(0) => {
+                if let Ok(mut st) = state.lock() {
+                    st.client_connections = st.client_connections.saturating_sub(1);
+                }
+                return;
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(2)),
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => {
+                if let Ok(mut st) = state.lock() {
+                    st.client_connections = st.client_connections.saturating_sub(1);
+                }
+                return;
+            }
+        }
+    }
+    if magic == j2534_rpc::FRAME_MAGIC {
+        handle_rpc_client(stream, state);
+    } else {
+        handle_session_client(stream, state);
+    }
+}
+
+/// Serve a normalized `passthru::wire` session directly against the manager's
+/// single `vcibridge::engine` state machine (matching Android's architecture, T-079).
+fn handle_session_client(stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
+    struct ClientGuard(Arc<Mutex<ManagerState>>);
+    impl Drop for ClientGuard {
+        fn drop(&mut self) {
+            if let Ok(mut st) = self.0.lock() {
+                st.client_connections = st.client_connections.saturating_sub(1);
+            }
+        }
+    }
+    let _guard = ClientGuard(state.clone());
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let st_open = state.clone();
+    vcibridge::session::serve_with_hooks(stream, "j2534-client", move |hello_client, open_dev| {
+        let exe_opt = (!hello_client.trim().is_empty()).then_some(hello_client);
+        let dev_opt = (!open_dev.trim().is_empty()).then_some(open_dev);
+        let (persona, connected) = {
+            let mut st = st_open.lock().unwrap();
+            let resolved_json = st.resolve_client_api(exe_opt, dev_opt, true);
+            let persona = settings::parse(&resolved_json)
+                .and_then(|j| j.get("persona").cloned())
+                .and_then(|p| vcibridge::profiles::PersonaProfile::from_json(&p).ok())
+                .unwrap_or_else(vcibridge::profiles::standard_j2534_2);
+            if matches!(st.mode, LinkMode::Disconnected) {
+                let _ = st.connect_serial(false);
+            }
+            (persona, !matches!(st.mode, LinkMode::Disconnected))
+        };
+        if !connected {
+            return Err(j2534_spec::status::ERR_DEVICE_NOT_CONNECTED);
+        }
+        sync_engine_backend(&st_open);
+        Ok(persona)
+    });
+}
+
 fn handle_rpc_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
     struct ClientGuard(Arc<Mutex<ManagerState>>);
     impl Drop for ClientGuard {
@@ -1677,7 +1929,7 @@ fn handle_rpc_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
 }
 
 // ------------------------------------------------------------------------
-// Option schema (`docs/MANAGER_OPTIONS.md`). Every user-facing option
+// Option schema (docs/MANAGER_OPTIONS.md, T-046). Every user-facing option
 // is declared here once; /api/options and the GUI's Settings tab are
 // generated from it. Adapter options name the capability they need; they're
 // neither shown nor accepted for adapters without it.
@@ -1725,6 +1977,9 @@ const OPTIONS: &[OptionDef] = &[
     OptionDef { key: "listen_all", scope: OptScope::Global, ty: OptType::Bool,
         label: "Listen on all interfaces", help: "Accept J2534 clients from other machines (e.g. a Windows VM).",
         requires: None, overrides_app: false, restart: true },
+    OptionDef { key: "auto_match_clients", scope: OptScope::Global, ty: OptType::Bool,
+        label: "Auto-match known software profiles", help: "Automatically apply compatibility personas (e.g. DAS PartJ) to recognized apps. When off, every client receives strict Standard J2534-2 unless manually overridden.",
+        requires: None, overrides_app: false, restart: false },
     OptionDef { key: "auto_connect", scope: OptScope::Adapter, ty: OptType::Bool,
         label: "Auto-connect candidate", help: "May be tried when nothing is bound yet (first run).",
         requires: None, overrides_app: false, restart: false },
@@ -1786,6 +2041,7 @@ impl ManagerState {
             "bind" => J::Str(self.settings.bind.clone()),
             "rpc_trace" => J::Bool(self.settings.rpc_trace),
             "listen_all" => J::Bool(self.settings.listen_all),
+            "auto_match_clients" => J::Bool(self.settings.auto_match_clients),
             _ => J::Null,
         }
     }
@@ -1896,6 +2152,7 @@ impl ManagerState {
                         "auto_connect" => self.settings.auto_connect = b,
                         "rpc_trace" => self.settings.rpc_trace = b,
                         "listen_all" => self.settings.listen_all = b,
+                        "auto_match_clients" => self.settings.auto_match_clients = b,
                         _ => {}
                     }
                 }
@@ -2096,14 +2353,397 @@ fn build_status_json(st: &ManagerState) -> String {
     )
 }
 
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(path: &str, name: &str) -> Option<String> {
+    let (_, q) = path.split_once('?')?;
+    for kv in q.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == name {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+impl ManagerState {
+    fn clients_json(&self) -> String {
+        use settings::Json as J;
+        let personas: Vec<J> = self
+            .catalog
+            .personas
+            .iter()
+            .map(vcibridge::profiles::PersonaProfile::to_json)
+            .collect();
+
+        let mut seen_keys: Vec<String> = Vec::new();
+        let mut clients: Vec<J> = Vec::new();
+
+        // 1. Built-in / catalog client rules first.
+        for rule in &self.catalog.clients {
+            seen_keys.push(rule.id.to_ascii_lowercase());
+            let rec = self.settings.client(&rule.id);
+            let manual = rec.and_then(|r| r.persona.as_deref());
+            let resolved = self.catalog.resolve(
+                rule.exe_names.first().map(String::as_str),
+                rule.android_packages.first().map(String::as_str),
+                rule.device_names.first().map(String::as_str),
+                self.settings.auto_match_clients,
+                manual,
+            );
+            clients.push(J::Obj(vec![
+                ("key".into(), J::Str(rule.id.clone())),
+                ("label".into(), J::Str(rule.label.clone())),
+                ("known".into(), J::Bool(true)),
+                ("recommended_persona".into(), J::Str(rule.recommended_persona.clone())),
+                (
+                    "manual_persona".into(),
+                    manual.map(|s| J::Str(s.into())).unwrap_or(J::Null),
+                ),
+                ("effective_persona".into(), J::Str(resolved.persona.id.clone())),
+                ("source".into(), J::Str(resolved.source.as_str().into())),
+                ("is_standard".into(), J::Bool(resolved.persona.is_standard())),
+                ("last_seen".into(), J::Num(rec.map(|r| r.last_seen_ms).unwrap_or(0) as f64)),
+                ("setup_kind".into(), rule.setup_kind.to_json()),
+                (
+                    "setup_steps".into(),
+                    J::Arr(rule.setup_steps.iter().map(|s| J::Str(s.clone())).collect()),
+                ),
+            ]));
+        }
+
+        // 2. Discovered / custom clients not covered by a catalog rule.
+        for rec in &self.settings.clients {
+            if seen_keys.contains(&rec.key.to_ascii_lowercase()) {
+                continue;
+            }
+            let resolved = self.catalog.resolve(
+                Some(&rec.key),
+                Some(&rec.key),
+                None,
+                self.settings.auto_match_clients,
+                rec.persona.as_deref(),
+            );
+            clients.push(J::Obj(vec![
+                ("key".into(), J::Str(rec.key.clone())),
+                ("label".into(), J::Str(rec.label.clone())),
+                ("known".into(), J::Bool(false)),
+                ("recommended_persona".into(), J::Str(vcibridge::profiles::STANDARD_PERSONA_ID.into())),
+                (
+                    "manual_persona".into(),
+                    rec.persona.as_deref().map(|s| J::Str(s.into())).unwrap_or(J::Null),
+                ),
+                ("effective_persona".into(), J::Str(resolved.persona.id.clone())),
+                ("source".into(), J::Str(resolved.source.as_str().into())),
+                ("is_standard".into(), J::Bool(resolved.persona.is_standard())),
+                ("last_seen".into(), J::Num(rec.last_seen_ms as f64)),
+                ("setup_kind".into(), vcibridge::profiles::SetupConfigKind::ManualSteps.to_json()),
+                ("setup_steps".into(), J::Arr(Vec::new())),
+            ]));
+        }
+
+        J::Obj(vec![
+            ("catalog_version".into(), J::Str(self.catalog.catalog_version.clone())),
+            ("auto_match_clients".into(), J::Bool(self.settings.auto_match_clients)),
+            ("personas".into(), J::Arr(personas)),
+            ("clients".into(), J::Arr(clients)),
+        ])
+        .to_pretty()
+    }
+
+    fn resolve_client_api(&mut self, exe: Option<&str>, device: Option<&str>, persist: bool) -> String {
+        use settings::Json as J;
+        let matched = self
+            .catalog
+            .clients
+            .iter()
+            .find(|c| c.matches(exe, None, device));
+        let raw_key = matched
+            .map(|c| c.id.clone())
+            .or_else(|| exe.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()))
+            .or_else(|| device.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "unknown".into());
+        // Sanitize untrusted query values before persisting (audit M-3).
+        let client_key: String = raw_key
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let client_key = if client_key.is_empty() {
+            "unknown".into()
+        } else {
+            client_key
+        };
+        let client_label = matched
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| client_key.clone());
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.settings.client(&client_key);
+        let manual = prev.and_then(|r| r.persona.clone());
+        let should_save = prev.is_none()
+            || prev
+                .map(|r| now_ms.saturating_sub(r.last_seen_ms) >= 60_000)
+                .unwrap_or(true);
+        let resolved = self.catalog.resolve(
+            exe,
+            None,
+            device,
+            self.settings.auto_match_clients,
+            manual.as_deref(),
+        );
+        if client_key != "unknown" {
+            self.settings.upsert_client(&client_key, &client_label, now_ms);
+            if persist && should_save {
+                self.settings.save();
+            }
+        }
+        J::Obj(vec![
+            ("client_key".into(), J::Str(client_key)),
+            ("client_label".into(), J::Str(client_label)),
+            ("source".into(), J::Str(resolved.source.as_str().into())),
+            (
+                "matched_client_id".into(),
+                resolved.matched_client_id.map(J::Str).unwrap_or(J::Null),
+            ),
+            ("persona".into(), resolved.persona.to_json()),
+        ])
+        .to_pretty()
+    }
+
+    fn set_client_persona(&mut self, key: &str, body: &settings::Json) -> Result<(), String> {
+        let Some(p_val) = body.get("persona") else {
+            return Err("body must contain 'persona' (persona id string or null)".into());
+        };
+        let persona = match p_val {
+            settings::Json::Null => None,
+            settings::Json::Str(s) if s.trim().is_empty() || s.eq_ignore_ascii_case("auto") => None,
+            settings::Json::Str(s) => {
+                if self.catalog.persona(s).is_none() {
+                    return Err(format!("unknown persona {s:?}"));
+                }
+                Some(s.clone())
+            }
+            _ => return Err("persona must be a string or null".into()),
+        };
+        let label = self
+            .catalog
+            .client(key)
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| key.to_string());
+        let rec = self.settings.upsert_client(key, &label, 0);
+        rec.persona = persona;
+        self.settings.save();
+        Ok(())
+    }
+
+    fn generate_client_config(&self, client_id: &str, apply: bool) -> Result<String, String> {
+        use settings::Json as J;
+        use vcibridge::profiles::{generate_das_slave_ini, SetupConfigKind};
+        let rule = self
+            .catalog
+            .client(client_id)
+            .ok_or_else(|| format!("unknown client {client_id:?}"))?;
+        match &rule.setup_kind {
+            SetupConfigKind::DasSlaveIni { device_name, paths } => {
+                let mut results = Vec::new();
+                for p in paths {
+                    let path = std::path::Path::new(p);
+                    let existing = std::fs::read_to_string(path).ok();
+                    let generated = generate_das_slave_ini(existing.as_deref(), device_name);
+                    let exists = existing.is_some();
+                    let mut wrote = false;
+                    let mut note = String::new();
+                    if apply {
+                        if exists {
+                            let bak = path.with_extension("ini.vcibridge.bak");
+                            if !bak.exists() {
+                                let _ = std::fs::copy(path, &bak);
+                            }
+                            match std::fs::write(path, &generated) {
+                                Ok(()) => {
+                                    wrote = true;
+                                    note = "Updated (backup saved as .vcibridge.bak)".into();
+                                }
+                                Err(e) => {
+                                    note = format!("Write failed (may need Administrator): {e}");
+                                }
+                            }
+                        } else {
+                            note = "File not present on this machine; copy generated text manually.".into();
+                        }
+                    }
+                    results.push(J::Obj(vec![
+                        ("path".into(), J::Str(p.clone())),
+                        ("exists".into(), J::Bool(exists)),
+                        ("wrote".into(), J::Bool(wrote)),
+                        ("note".into(), J::Str(note)),
+                        ("content".into(), J::Str(generated)),
+                    ]));
+                }
+                Ok(J::Obj(vec![
+                    ("client_id".into(), J::Str(rule.id.clone())),
+                    ("applied".into(), J::Bool(apply)),
+                    ("files".into(), J::Arr(results)),
+                ])
+                .to_pretty())
+            }
+            SetupConfigKind::ManualSteps => Err(format!(
+                "{} uses guided setup instructions rather than a generated config file",
+                rule.label
+            )),
+        }
+    }
+
+    fn profiles_catalog_json(&self) -> String {
+        use settings::Json as J;
+        let pretty = self.catalog.to_json().to_pretty();
+        let digest = vcibridge::profiles::sha256_hex(pretty.as_bytes());
+        let profiles_dir = settings::settings_dir()
+            .map(|d| d.join("profiles").display().to_string())
+            .unwrap_or_default();
+        J::Obj(vec![
+            ("sha256".into(), J::Str(digest)),
+            ("profiles_dir".into(), J::Str(profiles_dir)),
+            (
+                "warnings".into(),
+                J::Arr(self.catalog_warnings.iter().map(|w| J::Str(w.clone())).collect()),
+            ),
+            ("catalog".into(), self.catalog.to_json()),
+        ])
+        .to_pretty()
+    }
+
+    fn reload_profiles(&mut self) {
+        if let Some(dir) = settings::settings_dir() {
+            let (cat, warns) = vcibridge::profiles::ProfileCatalog::load_with_overlays(&dir);
+            self.catalog = cat;
+            self.catalog_warnings = warns;
+        }
+    }
+
+    fn import_profiles_catalog(&mut self, body: &str, persist: bool) -> Result<(), String> {
+        let j = settings::parse(body).ok_or_else(|| "body is not valid JSON".to_string())?;
+        let expected_sha = j
+            .get("sha256")
+            .and_then(settings::Json::as_str)
+            .map(str::to_string);
+        let raw_catalog = match j.get("catalog") {
+            Some(settings::Json::Str(s)) => s.clone(),
+            Some(obj @ settings::Json::Obj(_)) => obj.to_pretty(),
+            None => body.to_string(),
+            _ => return Err("'catalog' must be a JSON object or JSON string".into()),
+        };
+        let imported = vcibridge::profiles::ProfileCatalog::import_verified_catalog(
+            &raw_catalog,
+            expected_sha.as_deref(),
+        )?;
+        if persist {
+            if let Some(dir) = settings::settings_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("profiles-catalog.json");
+                let tmp = dir.join("profiles-catalog.json.tmp");
+                std::fs::write(&tmp, &raw_catalog)
+                    .map_err(|e| format!("write failed: {e}"))?;
+                std::fs::rename(&tmp, &path)
+                    .map_err(|e| format!("rename failed: {e}"))?;
+            }
+            self.reload_profiles();
+        } else {
+            self.catalog.merge_overlay(imported);
+        }
+        Ok(())
+    }
+}
+
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+
+/// Read a complete HTTP/1.x request (headers + full `Content-Length` body across
+/// TCP segments, up to `MAX_HTTP_BODY_BYTES`, audit H-4).
+fn read_http_request<R: Read>(stream: &mut R) -> Option<String> {
+    let mut data: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        if let Some(he) = header_end {
+            if data.len() >= he + content_len {
+                break;
+            }
+        } else if data.len() > MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let he = pos + 4;
+                        header_end = Some(he);
+                        let hdr_str = String::from_utf8_lossy(&data[..pos]);
+                        for line in hdr_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok()?;
+                                    if content_len > MAX_HTTP_BODY_BYTES {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if data.len() > he + MAX_HTTP_BODY_BYTES {
+                        return None;
+                    }
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
+}
+
 fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let Some(req_str) = read_http_request(&mut stream) else {
+        return;
     };
-    let req_str = String::from_utf8_lossy(&buf[..n]);
     let first_line = req_str.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -2131,30 +2771,105 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
         }
         (m, p) if (m == "GET" || m == "PUT") && p.starts_with("/api/adapters/") && p.ends_with("/options") => {
             let mac = p["/api/adapters/".len()..p.len() - "/options".len()].replace("%3A", ":").replace("%3a", ":");
-            let mut st = state.lock().unwrap();
-            let res = if m == "PUT" {
-                let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                settings::parse(body)
-                    .ok_or_else(|| "body is not valid JSON".to_string())
-                    .and_then(|j| st.set_adapter_options(&mac, &j))
-            } else {
-                Ok(())
+            let (resp, sync_pin) = {
+                let mut st = state.lock().unwrap();
+                let res = if m == "PUT" {
+                    let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    settings::parse(body)
+                        .ok_or_else(|| "body is not valid JSON".to_string())
+                        .and_then(|j| st.set_adapter_options(&mac, &j))
+                } else {
+                    Ok(())
+                };
+                let pin_after = if m == "PUT" && res.is_ok() {
+                    Some(st.pin_override)
+                } else {
+                    None
+                };
+                let resp = match res.and_then(|_| {
+                    st.adapters
+                        .iter()
+                        .find(|a| !a.mac.is_empty() && mac_norm(&a.mac) == mac_norm(&mac))
+                        .map(|a| st.adapter_options_json(a).to_pretty())
+                        .ok_or_else(|| format!("unknown adapter {mac:?}"))
+                }) {
+                    Ok(b) => ("200 OK", "application/json", b),
+                    Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+                };
+                (resp, pin_after)
             };
-            match res.and_then(|_| {
-                st.adapters
-                    .iter()
-                    .find(|a| !a.mac.is_empty() && mac_norm(&a.mac) == mac_norm(&mac))
-                    .map(|a| st.adapter_options_json(a).to_pretty())
-                    .ok_or_else(|| format!("unknown adapter {mac:?}"))
-            }) {
+            if let Some(ovr) = sync_pin {
+                if vcibridge::engine::has_backend() {
+                    vcibridge::engine::set_pin_override(ovr);
+                }
+            }
+            resp
+        }
+        ("GET", "/api/profiles/catalog") => {
+            let st = state.lock().unwrap();
+            ("200 OK", "application/json", st.profiles_catalog_json())
+        }
+        ("POST", "/api/profiles/reload") => {
+            let mut st = state.lock().unwrap();
+            st.reload_profiles();
+            ("200 OK", "application/json", st.profiles_catalog_json())
+        }
+        ("POST", "/api/profiles/import") => {
+            let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let mut st = state.lock().unwrap();
+            match st.import_profiles_catalog(body, true) {
+                Ok(()) => ("200 OK", "application/json", st.profiles_catalog_json()),
+                Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+            }
+        }
+        ("GET", "/api/clients") => {
+            let st = state.lock().unwrap();
+            ("200 OK", "application/json", st.clients_json())
+        }
+        ("GET", p) if p.starts_with("/api/clients/resolve") => {
+            let exe = query_param(p, "exe");
+            let device = query_param(p, "device");
+            let mut st = state.lock().unwrap();
+            (
+                "200 OK",
+                "application/json",
+                st.resolve_client_api(exe.as_deref(), device.as_deref(), true),
+            )
+        }
+        ("POST", p) if p.starts_with("/api/clients/") && p.ends_with("/generate-config") => {
+            let id = percent_decode(
+                &p["/api/clients/".len()..p.len() - "/generate-config".len()],
+            );
+            let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let apply = settings::parse(body)
+                .and_then(|j| j.get("apply").and_then(settings::Json::as_bool))
+                .unwrap_or(false);
+            let st = state.lock().unwrap();
+            match st.generate_client_config(&id, apply) {
                 Ok(b) => ("200 OK", "application/json", b),
                 Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
             }
         }
-        ("POST", "/api/connect-mock") => {
+        ("PUT", p) if p.starts_with("/api/clients/") => {
+            let key = percent_decode(&p["/api/clients/".len()..]);
+            let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             let mut st = state.lock().unwrap();
-            st.connect_mock();
-            ("200 OK", "application/json", build_status_json(&st))
+            match settings::parse(body)
+                .ok_or_else(|| "body is not valid JSON".to_string())
+                .and_then(|j| st.set_client_persona(&key, &j))
+            {
+                Ok(()) => ("200 OK", "application/json", st.clients_json()),
+                Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+            }
+        }
+        ("POST", "/api/connect-mock") => {
+            let json = {
+                let mut st = state.lock().unwrap();
+                st.connect_mock();
+                build_status_json(&st)
+            };
+            sync_engine_backend(&state);
+            ("200 OK", "application/json", json)
         }
         ("POST", p) if p.starts_with("/api/connect-serial") => {
             let pair = p.contains("pair=1");
@@ -2163,8 +2878,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
             ("200 OK", "application/json", build_status_json(&st))
         }
         ("POST", "/api/scan") => {
+            // Run active Bluetooth inquiry outside the state mutex on Windows
+            // so nearby unpaired VCIs (e.g. AP2500 hidden by Windows 11's
+            // "Default" BT discovery filter) are discovered without blocking
+            // concurrent /api/status polls.
+            #[cfg(target_os = "windows")]
+            let bt = win32_bt::discover_devices();
+            #[cfg(target_os = "macos")]
+            let bt = rfcomm::paired_devices();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let bt: Vec<(String, String)> = Vec::new();
             let mut st = state.lock().unwrap();
-            st.scan_adapters();
+            st.scan_adapters_with_bt(bt);
             ("200 OK", "application/json", build_status_json(&st))
         }
         ("POST", p) if p.starts_with("/api/connect-adapter") => {
@@ -2183,9 +2908,13 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
             ("200 OK", "application/json", body)
         }
         ("POST", "/api/disconnect") => {
-            let mut st = state.lock().unwrap();
-            st.disconnect();
-            ("200 OK", "application/json", build_status_json(&st))
+            let json = {
+                let mut st = state.lock().unwrap();
+                st.disconnect();
+                build_status_json(&st)
+            };
+            sync_engine_backend(&state);
+            ("200 OK", "application/json", json)
         }
         ("POST", "/api/vbatt") => {
             let mut st = state.lock().unwrap();
@@ -2238,14 +2967,20 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
                 None
             };
             let remember = p.contains("remember=1") || p.contains("remember=true");
-            let mut st = state.lock().unwrap();
-            st.apply_pin_override_now(ovr, remember);
-            ("200 OK", "application/json", build_status_json(&st))
+            let json = {
+                let mut st = state.lock().unwrap();
+                st.apply_pin_override_now(ovr, remember);
+                build_status_json(&st)
+            };
+            if vcibridge::engine::has_backend() {
+                vcibridge::engine::set_pin_override(ovr);
+            }
+            ("200 OK", "application/json", json)
         }
         ("POST", p) if p.starts_with("/api/quick-test") => {
             let mut st = state.lock().unwrap();
             // These probes build raw RPC frames, so every wire detail comes
-            // from the active profile.
+            // from the active profile: AP200 frames hang a TopScan (FINDINGS F-040).
             let prof = st.profile;
             let pin_probe = !p.contains("w211_can");
             if pin_probe && !prof.pin_mux {
@@ -2735,7 +3470,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <div style="margin-top:auto;display:flex;flex-direction:column;gap:6px">
         <div style="text-align:center;font-size:10.5px;color:var(--muted)">No vehicle plugged in?</div>
         <button class="btn ghost" onclick="api('/api/connect-mock')">
-          Start Bench Simulator (W211 &amp; Sprinter)
+          Start Bench Simulator
         </button>
       </div>
     </div>
@@ -2770,8 +3505,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <div class="card" style="padding:10px">
         <div class="card-label" style="margin-bottom:7px">Quick ECU Probes</div>
         <div class="btn-row-2">
-          <button class="btn ghost" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=w211_can')">W211 CAN (07E0)</button>
-          <button class="btn ghost" id="btn-probe-sprinter" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=sprinter_esp')">Sprinter ESP (P11)</button>
+          <button class="btn ghost" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=w211_can')">CAN OBD (07E0)</button>
+          <button class="btn ghost" id="btn-probe-sprinter" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=sprinter_esp')">K-Line (P11)</button>
         </div>
       </div>
 
@@ -2819,7 +3554,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <span>Engine CDI</span><span class="sub">Pin 7</span>
       </button>
       <button class="chip" data-pin="0x0B00" onclick="setPin('0x0B00')">
-        <span>Sprinter ESP</span><span class="sub">Pin 11</span>
+        <span>ESP / ABS</span><span class="sub">Pin 11</span>
       </button>
       <button class="chip" data-pin="0x0C00" onclick="setPin('0x0C00')">
         <span>Airbag / SRS</span><span class="sub">Pin 12</span>
@@ -2836,10 +3571,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- SETTINGS: rendered from /api/options (docs/MANAGER_OPTIONS.md) -->
+  <!-- SETTINGS: rendered from /api/options and /api/clients (docs/MANAGER_OPTIONS.md) -->
   <div class="panel" id="panel-settings">
     <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:0 2px 6px">Manager</div>
     <div class="card" id="opt-global" style="padding:10px 12px"></div>
+    <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:12px 2px 6px">Clients &amp; Software Personas</div>
+    <div id="opt-clients" style="display:flex;flex-direction:column;gap:9px"></div>
     <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:12px 2px 6px">Adapters</div>
     <div id="opt-adapters" style="display:flex;flex-direction:column;gap:9px"></div>
     <div id="opt-error" class="hidden" style="color:#f87171;font-size:11px;padding:6px 2px"></div>
@@ -2885,13 +3622,74 @@ function switchTab(name) {
 // ---- Settings tab: everything below is generated from /api/options ----
 const PIN_PRESETS = [
   ['', 'Follow the application'], ['0x060E', 'CAN 6+14'], ['0x070F', 'OBD K+L 7+15'],
-  ['0x0700', 'Engine CDI pin 7'], ['0x0B00', 'Sprinter ESP pin 11'], ['0x0C00', 'Airbag pin 12'],
+  ['0x0700', 'K-Line pin 7'], ['0x0B00', 'ESP/ABS pin 11'], ['0x0C00', 'Airbag pin 12'],
   ['0x0D00', 'Shifter EWM pin 13'], ['0x0100', 'Aux K pin 1'], ['0x0900', 'Aux K pin 9'],
 ];
 let OPTS = null;
-function esc(t) { return String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+let CLIENTS = null;
+function esc(t) { return String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function loadOptions() {
   try { OPTS = await (await fetch('/api/options')).json(); renderOptions(); } catch (e) {}
+  try { CLIENTS = await (await fetch('/api/clients')).json(); renderClients(); } catch (e) {}
+}
+async function setClientPersona(key, persona) {
+  const r = await fetch('/api/clients/' + encodeURIComponent(key), {
+    method: 'PUT',
+    body: JSON.stringify({ persona: persona || null })
+  });
+  const j = await r.json();
+  const err = document.getElementById('opt-error');
+  err.classList.toggle('hidden', !j.error);
+  err.textContent = j.error || '';
+  if (!j.error) { CLIENTS = j; renderClients(); }
+}
+async function genClientConfig(id, apply, btnEl) {
+  const r = await fetch('/api/clients/' + encodeURIComponent(id) + '/generate-config', {
+    method: 'POST',
+    body: JSON.stringify({ apply: !!apply })
+  });
+  const j = await r.json();
+  const box = btnEl && btnEl.closest('details') ? btnEl.closest('details').querySelector('.cfg-out') : null;
+  if (!box) return;
+  if (j.error) { box.textContent = 'Error: ' + j.error; box.classList.remove('hidden'); return; }
+  box.textContent = (j.files || []).map(f =>
+    f.path + (f.wrote ? ' [UPDATED]' : f.exists ? ' [found]' : ' [not on this host]') +
+    (f.note ? ' — ' + f.note : '') + '\n' + f.content
+  ).join('\n---\n');
+  box.classList.remove('hidden');
+}
+function renderClients() {
+  const el = document.getElementById('opt-clients');
+  if (!el || !CLIENTS) return;
+  const personas = CLIENTS.personas || [];
+  el.innerHTML = (CLIENTS.clients || []).map(c => {
+    const key = esc(c.key);
+    const badge = c.is_standard
+      ? '<span style="font-size:10px;color:#34d399">standard</span>'
+      : '<span style="font-size:10px;color:#fbbf24">' + esc(c.effective_persona) + ' (' + esc(c.source) + ')</span>';
+    const opts = '<option value="" ' + (!c.manual_persona ? 'selected' : '') + '>' +
+      (CLIENTS.auto_match_clients ? 'Auto (' + esc(c.recommended_persona) + ')' : 'Default (standard-j2534-2)') +
+      '</option>' + personas.map(p =>
+        '<option value="' + esc(p.id) + '" ' + (c.manual_persona === p.id ? 'selected' : '') + '>' + esc(p.label) + '</option>'
+      ).join('');
+    const steps = (c.setup_steps || []).map(s => '<li>' + esc(s) + '</li>').join('');
+    const genBtns = c.setup_kind && c.setup_kind.kind === 'das_slave_ini'
+      ? '<div style="display:flex;gap:6px;margin-top:6px">' +
+          '<button class="btn ghost" style="width:auto;padding:2px 8px;font-size:10.5px" data-key="' + key + '" onclick="genClientConfig(this.dataset.key, false, this)">Preview slave.ini</button>' +
+          '<button class="btn primary" style="width:auto;padding:2px 8px;font-size:10.5px" data-key="' + key + '" onclick="genClientConfig(this.dataset.key, true, this)">Apply slave.ini</button>' +
+        '</div><pre class="cfg-out hidden" style="margin-top:6px;padding:6px;background:rgba(15,23,42,0.7);border-radius:4px;font-size:10px;overflow-x:auto;white-space:pre-wrap"></pre>'
+      : '';
+    const setup = (steps || genBtns)
+      ? '<details style="margin-top:6px"><summary style="font-size:10.5px;color:var(--muted);cursor:pointer">Setup instructions &amp; config</summary>' +
+          (steps ? '<ol style="margin:4px 0 0 16px;padding:0;font-size:10.5px;color:var(--muted)">' + steps + '</ol>' : '') +
+          genBtns + '</details>'
+      : '';
+    return '<div class="card" style="padding:10px 12px">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+        '<div><strong>' + esc(c.label) + '</strong> ' + badge + '</div>' +
+        '<select style="max-width:170px" data-key="' + key + '" onchange="setClientPersona(this.dataset.key, this.value)">' + opts + '</select>' +
+      '</div>' + setup + '</div>';
+  }).join('');
 }
 async function putOpt(url, obj) {
   const r = await fetch(url, { method: 'PUT', body: JSON.stringify(obj) });
@@ -3202,6 +4000,10 @@ fn main() {
             use std::os::windows::process::CommandExt;
             let my_pid = std::process::id();
             let _ = Command::new("taskkill")
+                .args(["/F", "/IM", "vcibridge-tray.exe"])
+                .creation_flags(0x0800_0000)
+                .output();
+            let _ = Command::new("taskkill")
                 .args(["/F", "/FI", &format!("PID ne {my_pid}"), "/IM", "vcibridge-manager.exe"])
                 .creation_flags(0x0800_0000)
                 .output();
@@ -3210,7 +4012,8 @@ fn main() {
     }
     #[cfg(target_os = "windows")]
     if args.iter().any(|a| a == "--post-install") {
-        win32_install::run_post_install_check();
+        let quiet = args.iter().any(|a| a == "--quiet");
+        win32_install::run_post_install_check(quiet);
         return;
     }
     // Windows: the manager's own log by default, separate from the DLL's
@@ -3386,8 +4189,9 @@ fn main() {
 
     // The RPC accept loop moves to a worker thread on macOS so the main
     // thread can pump its run loop: IOBluetooth's native RFCOMM transport
-    // macOS IOBluetooth delivers RX on the main dispatch queue, and nothing arrives
-    // unless the main thread services the run loop.
+    // (TopScan) delivers RX on the main dispatch queue, and nothing arrives
+    // unless the main thread services it (bgmain pattern, see
+    // project/FINDINGS.md F-011).
     let accept_state = state.clone();
     std::thread::spawn(move || {
         for stream in rpc_listener.incoming().flatten() {
@@ -3396,14 +4200,14 @@ fn main() {
                 st.client_connections += 1;
             }
             let st = accept_state.clone();
-            thread::spawn(move || handle_rpc_client(stream, st));
+            thread::spawn(move || handle_client(stream, st));
         }
     });
 
     #[cfg(target_os = "macos")]
     {
         let never = std::sync::atomic::AtomicBool::new(false);
-        vcibridge::backend::ap200::rfcomm::pump_main_runloop(&never);
+        vcibridge::backend::j2534_rpc::rfcomm::pump_main_runloop(&never);
     }
     #[cfg(not(target_os = "macos"))]
     loop {
@@ -3411,8 +4215,8 @@ fn main() {
     }
 }
 
-/// `vcibridge-manager config …`: read and change the manager's
-/// options from a shell (headless machines, scripts). Uses the same
+/// `vcibridge-manager config …` (T-048): read and change the manager's
+/// options from a shell (headless machines, WinRM, scripts). Uses the same
 /// schema and validation as `/api/options`. If a manager is running, it goes
 /// through its HTTP API, so the change applies at once and the running
 /// manager doesn't overwrite it later; only otherwise it edits
@@ -3689,8 +4493,8 @@ mod win32_install {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn run_post_install_check() {
-        // 1. Stop any older running instance first (via HTTP shutdown and taskkill for any other PID)
+    pub fn run_post_install_check(quiet: bool) {
+        // 1. Stop any older running tray / manager instance first (HTTP shutdown, then taskkill).
         if let Ok(mut s) = std::net::TcpStream::connect_timeout(
             &"127.0.0.1:25341".parse().unwrap(),
             std::time::Duration::from_millis(200),
@@ -3702,14 +4506,38 @@ mod win32_install {
         }
         let my_pid = std::process::id();
         let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "vcibridge-tray.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("taskkill")
             .args(["/F", "/FI", &format!("PID ne {my_pid}"), "/IM", "vcibridge-manager.exe"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
-        // 2. Verify DLL exists next to vcibridge-manager.exe and registry key is registered
+        // 2. Ensure ProgramData log directory and driver log file are writable by non-admin users.
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            let pd = std::path::PathBuf::from(pd);
+            let data_dir = pd.join("VCI Bridge");
+            let dll_log = pd.join("vcibridge.log");
+            let _ = std::fs::create_dir_all(&data_dir);
+            if !dll_log.exists() {
+                let _ = std::fs::File::create(&dll_log);
+            }
+            let _ = Command::new("icacls")
+                .args([dll_log.to_string_lossy().as_ref(), "/grant", "*S-1-5-32-545:(M)"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = Command::new("icacls")
+                .args([data_dir.to_string_lossy().as_ref(), "/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+
+        // 3. Verify DLL exists next to vcibridge-manager.exe and registry key is registered.
         let exe_path = std::env::current_exe().unwrap_or_default();
         let dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
         let dll_path = dir.join("vcibridge.dll");
+        let tray_path = dir.join("vcibridge-tray.exe");
         let dll_ok = dll_path.exists();
 
         let reg_out = Command::new("reg")
@@ -3731,28 +4559,47 @@ mod win32_install {
                 .output();
         }
 
-        // 3. Configure Mercedes DAS / Xentry PassThru (slave.ini & GlobalUserSettings.properties) if installed
+        // 4. Configure Mercedes DAS / Xentry PassThru (slave.ini & GlobalUserSettings.properties) if installed.
+        // Preserve raw single-byte Latin-1 encoding (umlauts in German comments) and only rewrite if changed.
         for ini_path in [
             r"C:\ProgramData\Mercedes-Benz\config\DAS\caesar\driver\slave.ini",
             r"C:\ProgramData\Mercedes-Benz\config\Xentry\caesar\driver\slave.ini",
         ] {
             if let Ok(bytes) = std::fs::read(ini_path) {
-                let text = String::from_utf8_lossy(&bytes);
-                let mut updated = String::with_capacity(text.len());
+                let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 32);
                 let mut in_partj = false;
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with('[') {
-                        in_partj = trimmed.eq_ignore_ascii_case("[PartJ]");
+                let mut changed = false;
+                for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+                    let line_no_eol = raw_line
+                        .strip_suffix(b"\r\n")
+                        .or_else(|| raw_line.strip_suffix(b"\n"))
+                        .unwrap_or(raw_line);
+                    let trimmed = line_no_eol
+                        .iter()
+                        .copied()
+                        .skip_while(|b| b.is_ascii_whitespace())
+                        .collect::<Vec<u8>>();
+                    if trimmed.starts_with(b"[") {
+                        in_partj = trimmed
+                            .split(|&b| b == b']')
+                            .next()
+                            .map(|s| s.eq_ignore_ascii_case(b"[PartJ"))
+                            .unwrap_or(false);
                     }
-                    if in_partj && trimmed.starts_with("DeviceName=") {
-                        updated.push_str(&format!("DeviceName=\"{DEVICE_NAME}\"\r\n"));
+                    if in_partj && trimmed.starts_with(b"DeviceName=") {
+                        let desired = format!("DeviceName=\"{DEVICE_NAME}\"");
+                        if line_no_eol != desired.as_bytes() {
+                            changed = true;
+                        }
+                        out.extend_from_slice(desired.as_bytes());
+                        out.extend_from_slice(b"\r\n");
                     } else {
-                        updated.push_str(line);
-                        updated.push_str("\r\n");
+                        out.extend_from_slice(raw_line);
                     }
                 }
-                let _ = std::fs::write(ini_path, updated.as_bytes());
+                if changed {
+                    let _ = std::fs::write(ini_path, &out);
+                }
             }
         }
         let xentry_props = r"C:\ProgramData\Mercedes-Benz\config\Xentry\GlobalUserSettings.properties";
@@ -3773,19 +4620,46 @@ mod win32_install {
             let _ = std::fs::write(xentry_props, updated);
         }
 
+        // Migrate FORScan's earlier "VCI Bridge AP200" selection to "VCI Bridge".
+        if let Ok(entries) = std::fs::read_dir(r"C:\Users") {
+            for ent in entries.flatten() {
+                let ini = ent.path().join(r"AppData\Roaming\FORScan\settings.ini");
+                if let Ok(text) = std::fs::read_to_string(&ini) {
+                    let legacy = format!("J2534_SEL={LEGACY_DEVICE_NAME}");
+                    if text.contains(&legacy) {
+                        let replaced = text.replace(&legacy, &format!("J2534_SEL={DEVICE_NAME}"));
+                        let _ = std::fs::write(&ini, replaced);
+                    }
+                }
+            }
+        }
+
+        // Quiet / headless installs (e.g. `msiexec /qn` over WinRM) must never
+        // spawn a Session-0 tray GUI or block on MessageBoxW.
+        if quiet {
+            return;
+        }
+
         unsafe {
-            let title = wide_nul("VCI Bridge Pass-Through Installer");
+            let title = wide_nul("VCI Bridge Pass-Thru Installer");
             if dll_ok && reg_ok {
-                // Spawn the tray manager in the background (with --connect so it links immediately)
-                let _ = Command::new(&exe_path)
-                    .arg("--connect")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+                // Start the native tray app (which starts vcibridge-manager --no-tray).
+                if tray_path.exists() {
+                    let _ = Command::new(&tray_path)
+                        .current_dir(dir)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                } else {
+                    let _ = Command::new(&exe_path)
+                        .current_dir(dir)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
                 let msg = wide_nul(
-                    "VCI Bridge driver & tray manager installed/updated successfully!\n\n\
-                     • J2534-1 / J2534-2 PassThru DLL registered for DAS / Xentry\n\
-                     • AP200 Taskbar Tray Icon is now running in the system tray\n\
-                     • Click 'Pair & Connect AP200' in the popout to pair your VCI",
+                    "VCI Bridge J2534 driver & tray installed successfully!\n\n\
+                     • SAE J2534-1 / J2534-2 Pass-Thru DLL registered as \"VCI Bridge\"\n\
+                     • VCI Bridge tray icon is now running in the notification area\n\
+                     • Click the tray icon to select and connect your Bluetooth VCI (AP200, AP2500, or TopScan)",
                 );
                 // MB_OK | MB_ICONINFORMATION (0x40) | MB_SETFOREGROUND (0x10000)
                 let _ = MessageBoxW(ptr::null_mut(), msg.as_ptr(), title.as_ptr(), 0x0001_0040);
@@ -3807,6 +4681,7 @@ mod win32_install {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 mod win32_bt {
     use std::ffi::c_void;
     use std::process::Command;
@@ -4021,22 +4896,22 @@ mod win32_bt {
     }
 
     /// The AP200 connect: names `AP-*` or containing "autel". No pairing
-    /// removal: the AP200 keeps its pairing across sessions and power cycles,
-    /// and removing it would unpair an AP200
+    /// removal: the AP200 keeps its pairing across sessions and power cycles
+    /// (FINDINGS F-014 disproved), and removing it would unpair an AP200
     /// that's merely switched off while another adapter is in use.
     pub fn connect_rfcomm_ap200(
         hint_mac: &str,
         allow_inquiry: bool,
     ) -> Result<(BthSocket, String, String), String> {
-        let p = &vcibridge::backend::ap200::AP200_PROFILE;
+        let p = &vcibridge::backend::j2534_rpc::AP200_PROFILE;
         connect_rfcomm_named(hint_mac, p.bt_hints, p.label, allow_inquiry, false)
     }
 
     /// Winsock RFCOMM channel 1 to a paired/discovered device, shared by all
     /// adapters. `name_hints` are lowercase substrings (`^x` = prefix). The
     /// adapter's MAC (`hint_mac`) wins when given. `remove_stale_pairing`
-    /// removes the pairing before the retry; it must stay false for adapters
-    /// with persistent pairings.
+    /// removes the pairing before the retry; it must stay false for the
+    /// TopScan, whose pairing is persistent (ISSUES I-001).
     pub fn connect_rfcomm_named(
         hint_mac: &str,
         name_hints: &[&str],
@@ -4044,7 +4919,7 @@ mod win32_bt {
         allow_inquiry: bool,
         remove_stale_pairing: bool,
     ) -> Result<(BthSocket, String, String), String> {
-        let matches = |name: &str| vcibridge::backend::ap200::bt_name_matches(name, name_hints);
+        let matches = |name: &str| vcibridge::backend::j2534_rpc::bt_name_matches(name, name_hints);
         unsafe {
             let mut wsa = [0u8; 512];
             let _ = WSAStartup(0x0202, wsa.as_mut_ptr());
@@ -4186,18 +5061,29 @@ mod win32_bt {
     }
 
     /// Paired/remembered Bluetooth devices as `(mac, name)`, MAC formatted like
-    /// macOS (`aa-bb-cc-44-55-66`), for the shared adapter inventory. No inquiry.
+    /// macOS (`02-00-00-00-00-02`), for the shared adapter inventory. No inquiry.
     pub fn paired_devices() -> Vec<(String, String)> {
+        enumerate_devices(false)
+    }
+
+    /// Paired/remembered *plus* live Classic inquiry (`~3.8 s`) so nearby
+    /// unpaired VCIs (e.g. AP2500 with `cod=0x800610` hidden by Windows 11's
+    /// default Settings picker) appear directly in VCI Bridge on Rescan.
+    pub fn discover_devices() -> Vec<(String, String)> {
+        enumerate_devices(true)
+    }
+
+    fn enumerate_devices(inquiry: bool) -> Vec<(String, String)> {
         let mut out = Vec::new();
         unsafe {
             let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
                 dw_size: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
                 f_return_authenticated: 1,
                 f_return_remembered: 1,
-                f_return_unknown: 0,
+                f_return_unknown: if inquiry { 1 } else { 0 },
                 f_return_connected: 1,
-                f_issue_inquiry: 0,
-                c_timeout_multiplier: 1,
+                f_issue_inquiry: if inquiry { 1 } else { 0 },
+                c_timeout_multiplier: if inquiry { 3 } else { 1 },
                 h_radio: ptr::null_mut(),
             };
             let mut dev = BLUETOOTH_DEVICE_INFO {
@@ -4336,7 +5222,7 @@ mod win32_bt {
             let _ = BluetoothFindDeviceClose(h_find);
 
             let (mut target_dev, dev_name) = matched.ok_or_else(|| {
-                "AP200 not found in Bluetooth range — verify 12V OBD power".to_string()
+                "VCI adapter not found in Bluetooth range — verify 12V OBD power".to_string()
             })?;
 
             if target_dev.f_remembered != 0 {
@@ -4365,22 +5251,29 @@ mod win32_bt {
 }
 
 /// How long the manager waits for the adapter's reply to one forwarded
-/// request. One table for every adapter: 2.5 s, except Open (600 ms, retried)
-/// and the five-baud init ioctl, which the TopScan answers only after ~6.3 s.
+/// request. One table for every adapter: 2.5 s, except Open (600 ms, retried),
+/// five-baud init (`10 s`, TopScan answers after ~6.3 s), fast init (`5 s`,
+/// matching `lib.rs`), and `WriteMsgs` (honors the caller's `timeout_ms` word
+/// with `+1 s` transport headroom, bounded to `2.5 s..30 s`).
 fn hw_reply_timeout(req: &Frame) -> Duration {
     if req.kind_or_status == kind::IOCTL && req.opcode == cmd::IOCTL_FIVE_BAUD_INIT_AUTEL {
-        ap200::FIVE_BAUD_REPLY_TIMEOUT
+        j2534_rpc::FIVE_BAUD_REPLY_TIMEOUT
+    } else if req.kind_or_status == kind::IOCTL && req.opcode == cmd::IOCTL_FAST_INIT {
+        Duration::from_secs(5)
     } else if req.kind_or_status == kind::J2534 && req.opcode == cmd::OPEN {
         // Same as the backend's first Open attempt: both adapters answer in
-        // ~40 ms, and the AP200 can ignore the first frame after connecting,
-        // which the caller retries.
+        // ~40 ms, and the AP200 ignores the first frame after connecting
+        // (FINDINGS F-034), which the caller retries.
         Duration::from_millis(600)
+    } else if req.kind_or_status == kind::J2534 && req.opcode == cmd::WRITE_MSGS && req.payload.len() >= 8 {
+        let caller_ms = u32::from_le_bytes(req.payload[4..8].try_into().unwrap()) as u64;
+        Duration::from_millis(caller_ms.saturating_add(1000).clamp(2500, 30_000))
     } else {
         Duration::from_millis(2500)
     }
 }
 
-/// Normalised MAC for comparisons: `aa-bb-cc-…` and `AA:BB:CC:…` compare equal.
+/// Normalised MAC for comparisons: `90-e2-fc-…` and `90:E2:FC:…` compare equal.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn mac_norm(mac: &str) -> String {
     mac.replace('-', ":").to_ascii_uppercase()
@@ -4423,7 +5316,7 @@ impl ManagerState {
             let kind = self
                 .settings
                 .adapter(&mac)
-                .and_then(|r| ap200::profile_by_name(&r.kind))
+                .and_then(|r| j2534_rpc::profile_by_name(&r.kind))
                 .map(|p| p.name)
                 .unwrap_or(AP200_PROFILE.name);
             return vec![AdapterInfo {
@@ -4459,7 +5352,7 @@ impl ManagerState {
         // inventory): connect to that address directly (e.g. a first TopScan
         // connect on Windows, where the RFCOMM connect completes pairing).
         if let Some((k, mac)) = want.as_deref().and_then(|w| w.split_once(':')) {
-            let kind = ap200::profile_by_name(k).map(|p| p.name);
+            let kind = j2534_rpc::profile_by_name(k).map(|p| p.name);
             if let Some(kind) = kind {
                 let known = self.adapters.iter().find(|a| mac_norm(&a.mac) == mac_norm(mac)).cloned();
                 return Some(known.unwrap_or(AdapterInfo {
@@ -4486,8 +5379,8 @@ impl ManagerState {
         }
     }
 
-    /// Pair `mac` if macOS doesn't already have it paired (no unpair first).
-    /// Used before every macOS RFCOMM connect.
+    /// Pair `mac` if macOS doesn't already have it paired (no unpair first,
+    /// ISSUES I-014). Used before every macOS RFCOMM connect.
     #[cfg(target_os = "macos")]
     fn ensure_paired(&mut self, mac: &str) -> Result<(), String> {
         let blueutil = if std::path::Path::new("/opt/homebrew/bin/blueutil").exists() {
@@ -4519,10 +5412,10 @@ impl ManagerState {
 /// Adapter kind from a Bluetooth device name (the profiles' `bt_hints`),
 /// shared by the macOS and Windows inventories.
 fn classify_bt_name(name: &str) -> Option<&'static str> {
-    ap200::profile_for_bt_name(name).map(|p| p.name)
+    j2534_rpc::profile_for_bt_name(name).map(|p| p.name)
 }
 
-/// The device part of an SPP tty path: `/dev/cu.AP-DEMO00000001` -> `AP-DEMO00000001`.
+/// The device part of an SPP tty path: `/dev/cu.AP-000000000001` -> `AP-000000000001`.
 fn port_device_name(port: &str) -> &str {
     let base = port.rsplit('/').next().unwrap_or(port);
     base.strip_prefix("cu.").or_else(|| base.strip_prefix("tty.")).unwrap_or(base)
@@ -4537,7 +5430,7 @@ fn legacy_last_adapter() -> Option<String> {
 }
 
 fn info_from_record(r: &settings::AdapterRecord) -> AdapterInfo {
-    let profile = ap200::profile_by_name(&r.kind).unwrap_or(&AP200_PROFILE);
+    let profile = j2534_rpc::profile_by_name(&r.kind).unwrap_or(&AP200_PROFILE);
     AdapterInfo {
         kind: profile.name,
         name: r.name.clone(),
@@ -4580,7 +5473,7 @@ mod option_schema_tests {
             }
             if let Some(cap) = a.requires {
                 assert!(
-                    ap200::PROFILES.iter().any(|p| has_capability(p, cap)),
+                    j2534_rpc::PROFILES.iter().any(|p| has_capability(p, cap)),
                     "{} requires unknown/unused capability {cap}",
                     a.key
                 );
@@ -4616,7 +5509,7 @@ mod option_schema_tests {
             }
         });
 
-        let mut backend = ap200::Ap200Backend::default().with_tcp_transport(addr);
+        let mut backend = j2534_rpc::J2534RpcBackend::default().with_tcp_transport(addr);
         backend.open().unwrap();
         let ch = backend
             .start_channel(j2534_spec::protocol::ISO9141, 0, 10_400)
@@ -4658,7 +5551,7 @@ mod option_schema_tests {
     fn consecutive_timeout_threshold_drops_dead_link() {
         let mut st = ManagerState::new(String::new(), String::new(), settings::Settings::default());
         st.connect_mock();
-        // A single post-connect timeout must not tear down the link.
+        // Single F-034-style timeout must not tear down the link.
         st.record_hw_timeout(false, "RFCOMM VCI timeout");
         assert_eq!(st.mode_name(), "mock");
         assert_eq!(st.consecutive_hw_timeouts, 1);
@@ -4678,8 +5571,8 @@ mod option_schema_tests {
     fn topscan_manager_forwards_j1962_pins_without_ffff0000_and_supports_override() {
         let mut st = ManagerState::new(String::new(), String::new(), settings::Settings::default());
         st.connect_mock();
-        st.profile = &ap200::TOPSCAN_PROFILE;
-        st.active_kind = ap200::TOPSCAN_PROFILE.name;
+        st.profile = &j2534_rpc::TOPSCAN_PROFILE;
+        st.active_kind = j2534_rpc::TOPSCAN_PROFILE.name;
 
         // 1. Normal J2534-2 MS-CAN connect + J1962_PINS=0x030B must NOT add 0xFFFF_0000 on TopScan.
         let ch = 0x83EE_7DE0u32;
@@ -4733,5 +5626,208 @@ mod option_schema_tests {
         .unwrap();
         assert_eq!(st.active_protocol, j2534_spec::protocol::ISO14230_PS);
         assert_eq!(st.active_channel_pinned, Some(0x0B00));
+    }
+
+    #[test]
+    fn hw_reply_timeout_honors_fast_init_and_write_msgs_timeout() {
+        let fast_init = Frame {
+            req_id: 1,
+            channel_id: 1,
+            kind_or_status: kind::IOCTL,
+            opcode: cmd::IOCTL_FAST_INIT,
+            payload: Vec::new(),
+        };
+        assert_eq!(hw_reply_timeout(&fast_init), Duration::from_secs(5));
+
+        let mut wm_payload = Vec::new();
+        wm_payload.extend_from_slice(&1u32.to_le_bytes());
+        wm_payload.extend_from_slice(&6000u32.to_le_bytes());
+        let wm_6s = Frame {
+            req_id: 2,
+            channel_id: 1,
+            kind_or_status: kind::J2534,
+            opcode: cmd::WRITE_MSGS,
+            payload: wm_payload,
+        };
+        assert_eq!(hw_reply_timeout(&wm_6s), Duration::from_secs(7));
+
+        let mut wm_huge_payload = Vec::new();
+        wm_huge_payload.extend_from_slice(&1u32.to_le_bytes());
+        wm_huge_payload.extend_from_slice(&60_000u32.to_le_bytes());
+        let wm_huge = Frame {
+            req_id: 3,
+            channel_id: 1,
+            kind_or_status: kind::J2534,
+            opcode: cmd::WRITE_MSGS,
+            payload: wm_huge_payload,
+        };
+        assert_eq!(hw_reply_timeout(&wm_huge), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn client_persona_resolution_and_das_config_preview() {
+        let mut st = ManagerState::new(String::new(), String::new(), settings::Settings::default());
+        assert!(st.settings.auto_match_clients);
+
+        // 1. Auto-match enabled: DAS32R2.exe -> das-partj.
+        let r1 = settings::parse(&st.resolve_client_api(Some("DAS32R2.exe"), None, false)).unwrap();
+        assert_eq!(r1.get("client_key").unwrap().as_str(), Some("mercedes-das"));
+        assert_eq!(r1.get("source").unwrap().as_str(), Some("auto"));
+        assert_eq!(
+            r1.get("persona").unwrap().get("id").unwrap().as_str(),
+            Some("das-partj")
+        );
+
+        // 2. Disable auto_match_clients -> DAS32R2.exe gets strict standard-j2534-2.
+        st.settings.auto_match_clients = false;
+        let r2 = settings::parse(&st.resolve_client_api(Some("DAS32R2.exe"), None, false)).unwrap();
+        assert_eq!(r2.get("source").unwrap().as_str(), Some("default"));
+        assert_eq!(
+            r2.get("persona").unwrap().get("id").unwrap().as_str(),
+            Some("standard-j2534-2")
+        );
+
+        // 3. Manual override beats disabled auto_match.
+        st.settings.upsert_client("mercedes-das", "Mercedes DAS / Xentry", 0).persona =
+            Some("openport-2.0".into());
+        let r3 = settings::parse(&st.resolve_client_api(Some("DAS32R2.exe"), None, false)).unwrap();
+        assert_eq!(r3.get("source").unwrap().as_str(), Some("manual"));
+        assert_eq!(
+            r3.get("persona").unwrap().get("id").unwrap().as_str(),
+            Some("openport-2.0")
+        );
+
+        // 4. Preview DAS slave.ini config generation.
+        let cfg = settings::parse(&st.generate_client_config("mercedes-das", false).unwrap()).unwrap();
+        let files = cfg.get("files").unwrap().as_arr().unwrap();
+        assert!(!files.is_empty());
+        assert!(files[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("DeviceName=\"VCI Bridge\""));
+
+        // 5. Verified catalog import merges new persona cleanly and rejects bad SHA-256.
+        let custom_cat = r#"{"schema_version":1,"catalog_version":"1.1.0","personas":[{"id":"custom-test","version":"1.0.0","label":"Custom Test"}],"clients":[]}"#;
+        let digest = vcibridge::profiles::sha256_hex(custom_cat.as_bytes());
+        let bad_req = format!("{{\"sha256\":\"deadbeef\",\"catalog\":{}}}", settings::Json::Str(custom_cat.into()).to_compact());
+        assert!(st.import_profiles_catalog(&bad_req, false).is_err());
+        let ok_req = format!("{{\"sha256\":\"{digest}\",\"catalog\":{}}}", settings::Json::Str(custom_cat.into()).to_compact());
+        st.import_profiles_catalog(&ok_req, false).unwrap();
+        assert!(st.catalog.persona("custom-test").is_some());
+
+        // 6. HTTP reader handles >4KB full catalog payloads split across TCP reads (audit H-4).
+        let big_body = st.catalog.to_json().to_pretty();
+        assert!(big_body.len() > 4096, "expected >4KB catalog body");
+        let hdr = format!(
+            "POST /api/profiles/import HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            big_body.len()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h_body = big_body.clone();
+        let sender = std::thread::spawn(move || {
+            let mut tx = std::net::TcpStream::connect(addr).unwrap();
+            tx.write_all(hdr.as_bytes()).unwrap();
+            tx.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            tx.write_all(h_body.as_bytes()).unwrap();
+            tx.flush().unwrap();
+        });
+        let (mut rx, _) = listener.accept().unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let full = read_http_request(&mut rx).unwrap();
+        sender.join().unwrap();
+        let (_, parsed_body) = full.split_once("\r\n\r\n").unwrap();
+        assert_eq!(parsed_body, big_body);
+    }
+
+    /// T-079 end-to-end: desktop TCP `:25340` auto-detects normalized
+    /// `passthru::wire` sessions, resolves client personas (`DAS32R2.exe` ->
+    /// `das-partj`, `FORScan.exe` -> `standard-j2534-2`), enforces engine
+    /// `pin_override`, and roundtrips OBD-II PID 0x0C cleanly.
+    #[test]
+    fn manager_serves_normalized_j2534_session_with_persona_and_pin_override() {
+        use passthru::client::Session;
+        use passthru::wire::{self, Param, WireMsg};
+
+        let mut st = ManagerState::new(String::new(), String::new(), settings::Settings::default());
+        st.connect_mock();
+        let state = Arc::new(Mutex::new(st));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. DAS32R2.exe auto-matches `das-partj`: empty ReadMsgs(Timeout=30) -> ERR_BUFFER_EMPTY (0x10),
+        //    and legacy 0xFFFF_0B00 J1962_PINS is accepted and normalized to 0x0000_0B00.
+        let st1 = state.clone();
+        let server1 = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handle_client(sock, st1);
+            listener
+        });
+        let tcp1 = TcpStream::connect(addr).unwrap();
+        let s1 = Session::handshake(tcp1, "DAS32R2.exe").unwrap();
+        assert_eq!(s1.implementer, vcibridge::session::IMPLEMENTER);
+        let dev1 = s1.open("").unwrap();
+        let ch1 = s1.connect(dev1, j2534_spec::protocol::ISO15765, 0, 500_000).unwrap();
+        let (st_empty, msgs) = s1.read_msgs(ch1, 1, 30);
+        assert_eq!(st_empty, j2534_spec::status::ERR_BUFFER_EMPTY);
+        assert!(msgs.is_empty());
+        assert!(s1
+            .ioctl(
+                ch1,
+                wire::ioctl::SET_CONFIG,
+                &Param::ConfigList(vec![(j2534_spec::config::J1962_PINS, 0xFFFF_0B00)])
+            )
+            .is_ok());
+        // OBD-II PID 0C roundtrip over TCP session.
+        let req = WireMsg {
+            protocol_id: j2534_spec::protocol::ISO15765,
+            data: vec![0, 0, 7, 0xDF, 0x02, 0x01, 0x0C],
+            ..Default::default()
+        };
+        assert_eq!(s1.write_msgs(ch1, &[req], 500), (0, 1));
+        let (rrc, rx) = s1.read_msgs(ch1, 1, 500);
+        assert_eq!(rrc, 0);
+        assert_eq!(&rx[0].data[4..6], &[0x41, 0x0C]);
+        drop(s1);
+        let listener = server1.join().unwrap();
+
+        // 2. FORScan.exe gets strict `standard-j2534-2`: empty ReadMsgs(Timeout=30) -> ERR_TIMEOUT (0x09),
+        //    and non-zero upper bits on J1962_PINS -> ERR_INVALID_IOCTL_VALUE (0x05).
+        let st2 = state.clone();
+        let server2 = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handle_client(sock, st2);
+        });
+        let tcp2 = TcpStream::connect(addr).unwrap();
+        let s2 = Session::handshake(tcp2, "FORScan.exe").unwrap();
+        let dev2 = s2.open("").unwrap();
+        let ch2 = s2.connect(dev2, j2534_spec::protocol::ISO15765, 0, 500_000).unwrap();
+        let (st_empty2, _) = s2.read_msgs(ch2, 1, 30);
+        assert_eq!(st_empty2, j2534_spec::status::ERR_TIMEOUT);
+        assert_eq!(
+            s2.ioctl(
+                ch2,
+                wire::ioctl::SET_CONFIG,
+                &Param::ConfigList(vec![(j2534_spec::config::J1962_PINS, 0xFFFF_0B00)])
+            ),
+            Err(j2534_spec::status::ERR_INVALID_IOCTL_VALUE)
+        );
+        // Live engine pin_override updates the channel cleanly.
+        vcibridge::engine::set_pin_override(Some(0x030B));
+        match s2.ioctl(
+            ch2,
+            wire::ioctl::GET_CONFIG,
+            &Param::ConfigList(vec![(j2534_spec::config::J1962_PINS, 0)]),
+        ) {
+            Ok(Param::ConfigList(v)) => assert_eq!(v, vec![(j2534_spec::config::J1962_PINS, 0x030B)]),
+            other => panic!("unexpected GET_CONFIG reply: {other:?}"),
+        }
+        vcibridge::engine::set_pin_override(None);
+        drop(s2);
+        server2.join().unwrap();
+        vcibridge::engine::uninstall_backend();
     }
 }

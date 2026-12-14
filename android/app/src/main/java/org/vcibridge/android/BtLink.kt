@@ -42,7 +42,7 @@ class BtLink(
         var connectedSocket: BluetoothSocket? = null
         for (attempt in 1..2) {
             adapter.cancelDiscovery() // discovery slows connects down
-            // Public Android Bluetooth SPP API (no hidden APIs or root required).
+            // The public API Autel's own app uses (FINDINGS F-053).
             val s = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
             socket = s
             try {

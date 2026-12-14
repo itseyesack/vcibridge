@@ -1,4 +1,4 @@
-//! Desktop notifications for things worth knowing while the
+//! Desktop notifications (project T-053) for things worth knowing while the
 //! flyout is closed: an adapter connected or disconnected, the connection
 //! manager stopped, a connect failed (also when DAS started it), or a tray
 //! action failed.
