@@ -8,34 +8,30 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 permissions:
   contents: write
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            cmd: cargo test -p vcibridge -p j2534-spec -p passthru-client
-          - os: macos-latest
-            cmd: cargo test --workspace
-    runs-on: ${{ matrix.os }}
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
-      - run: ${{ matrix.cmd }}
+      - run: cargo test -p vcibridge -p j2534-spec -p passthru-client
 
   windows:
     name: Windows (x64 + x86 MSI & Zip)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -48,7 +44,7 @@ jobs:
       - name: Build Windows packages
         run: ./scripts/package_windows.sh
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-packages
           path: |
@@ -57,30 +53,28 @@ jobs:
             dist/VCI-Bridge-*-windows.zip
 
   macos:
-    name: macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+    name: macOS (test + arm64 & x86_64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build macOS bundle
-        run: ./scripts/package_macos.sh --target ${{ matrix.target }}
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build macOS arm64 bundle
+        run: ./scripts/package_macos.sh --target aarch64-apple-darwin
+      - name: Build macOS x86_64 bundle
+        run: ./scripts/package_macos.sh --target x86_64-apple-darwin
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: macos-${{ matrix.arch }}
-          path: dist/VCI-Bridge-*-macos-${{ matrix.arch }}.zip
+          name: macos-packages
+          path: |
+            dist/VCI-Bridge-*-macos-arm64.zip
+            dist/VCI-Bridge-*-macos-x86_64.zip
 
   linux:
     name: Linux (${{ matrix.arch }})
@@ -98,7 +92,7 @@ jobs:
             linker_env: aarch64-linux-gnu-gcc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -123,7 +117,7 @@ jobs:
              LICENSE README.md "$STAGE/"
           tar -C dist -czf "dist/VCI-Bridge-${VERSION}-linux-${{ matrix.arch }}.tar.gz" "VCI-Bridge-${VERSION}-linux-${{ matrix.arch }}"
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
           path: dist/VCI-Bridge-*-linux-${{ matrix.arch }}.tar.gz
@@ -132,8 +126,8 @@ jobs:
     name: Android (APK + Client SDK AAR)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           java-version: "17"
           distribution: temurin
@@ -179,7 +173,7 @@ jobs:
           cp android/client/build/outputs/aar/client-release.aar "dist/android-out/passthru-client-${VERSION}.aar"
           ls -la dist/android-out
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-packages
           path: dist/android-out/*
@@ -190,12 +184,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           generate_release_notes: true
