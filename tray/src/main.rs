@@ -20,7 +20,9 @@ mod api;
 mod autostart;
 mod icon;
 mod notify;
+mod obd_port;
 mod prefs;
+mod shots;
 mod theme;
 mod views;
 
@@ -93,6 +95,10 @@ fn main() -> eframe::Result {
             }
         }
         return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--capture-shots") {
+        let dir = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp/vcibridge_shots"));
+        return shots::run(dir);
     }
     let show = args.iter().any(|a| a == "--show");
     let instance = match TcpListener::bind(INSTANCE_ADDR) {
@@ -250,7 +256,7 @@ fn build_menu(st: Option<&Value>, reachable: bool, busy: bool) -> Menu {
         let cur = st.and_then(|v| v.get("pin_override")).and_then(Value::as_str).map(str::to_uppercase);
         let sub = Submenu::new("Pin Mux", true);
         for (v, t) in views::MENU_PIN_PRESETS {
-            let checked = if v == "auto" { cur.is_none() } else { cur.as_deref() == Some(&v.to_uppercase()[..]) };
+            let checked = if *v == "auto" { cur.is_none() } else { cur.as_deref() == Some(&v.to_uppercase()[..]) };
             let _ = sub.append(&CheckMenuItem::with_id(format!("pins:{v}"), t, true, checked, None));
         }
         let _ = m.append(&sub);
@@ -304,9 +310,16 @@ impl TrayApp {
             sh.fast = true;
             sh.poke = true;
         }
-        // Reopening keeps the tab, page and scroll position.
-        // Adapter pages and Settings both show options.
+        // Smart default tab on open: Status when connected, Adapters when offline,
+        // unless the user currently has a sub-page/popover open or is on Clients.
+        let conn = self.api.lock().status.as_ref().map(views::is_connected).unwrap_or(false);
+        if self.vs.page.is_none() && self.vs.popover.is_none() && self.tab != Tab::Clients {
+            self.tab = if conn { Tab::Status } else { Tab::Adapters };
+        }
+        self.vs.last_connected = Some(conn);
+        self.vs.overflow_open = false;
         self.api.load_options();
+        self.api.load_clients();
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
@@ -475,11 +488,21 @@ impl eframe::App for TrayApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Escape peels off overlays first (overflow menu → popover → sub-page),
+        // and only hides the flyout when at a root tab.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.hide(&ctx);
-            return;
+            if self.vs.overflow_open {
+                self.vs.overflow_open = false;
+            } else if self.vs.popover.is_some() {
+                self.vs.popover = None;
+            } else if self.vs.page.is_some() {
+                self.vs.page = None;
+            } else {
+                self.hide(&ctx);
+                return;
+            }
         }
-        let (st, reachable, busy, error, starting, opts) = {
+        let (st, reachable, busy, error, starting, opts, clients_data, client_cfg, client_notice) = {
             let sh = self.api.lock();
             (
                 sh.status.clone(),
@@ -488,16 +511,28 @@ impl eframe::App for TrayApp {
                 sh.error.clone(),
                 sh.starting_manager.is_some_and(|t| t.elapsed() < Duration::from_secs(20)),
                 sh.options.clone(),
+                sh.clients.clone(),
+                sh.client_config.clone(),
+                sh.client_notice.clone(),
             )
         };
-        let has_mux = st.as_ref().map(|v| b(v, "pin_mux")).unwrap_or(false);
-        if self.tab == Tab::Pins && !has_mux {
-            self.tab = Tab::Adapters;
+        let conn = st.as_ref().map(views::is_connected).unwrap_or(false);
+        if self.vs.last_connected != Some(conn) {
+            self.vs.last_connected = Some(conn);
+            if self.tab != Tab::Clients {
+                self.tab = if conn { Tab::Status } else { Tab::Adapters };
+            }
         }
-        if opts.is_none() && reachable && !self.options_requested {
+        if !conn && matches!(self.vs.page, Some(views::Page::Pins)) {
+            self.vs.page = None;
+        }
+        if (opts.is_none() || clients_data.is_none()) && reachable && !self.options_requested {
             self.options_requested = true;
             self.api.load_options();
+            self.api.load_clients();
         }
+
+        let mut actions = views::UiActions::default();
         let pad = |l: i8, r: i8, t: i8, b: i8| egui::Margin { left: l, right: r, top: t, bottom: b };
         egui::Panel::top("hdr")
             .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(pad(14, 14, 10, 10)))
@@ -506,26 +541,7 @@ impl eframe::App for TrayApp {
                 theme::lock_width(ui);
                 views::header(ui, st.as_ref(), reachable);
                 ui.add_space(8.0);
-                let frames = st.as_ref().map(|v| api::n(v, "total_frames")).unwrap_or(0);
-                let mut tabs = vec![(Tab::Adapters, "Adapters".to_string())];
-                if has_mux {
-                    tabs.push((Tab::Pins, "Pins".into()));
-                }
-                tabs.push((Tab::Settings, "Settings".into()));
-                tabs.push((Tab::Log, if frames > 0 { format!("Log · {frames}") } else { "Log".into() }));
-                let items: Vec<(String, bool)> = tabs.iter().map(|(t, n)| (n.clone(), *t == self.tab)).collect();
-                if let Some(i) = theme::segmented(ui, &items) {
-                    let t = tabs[i].0;
-                    if t == Tab::Adapters {
-                        self.vs.page = None; // the tab always lands on the list
-                    }
-                    if t != self.tab {
-                        self.tab = t;
-                        if t == Tab::Settings || t == Tab::Adapters {
-                            self.api.load_options();
-                        }
-                    }
-                }
+                views::nav_bar(ui, st.as_ref(), &mut self.tab, &mut self.vs, &self.prefs, &self.api);
             });
         egui::Panel::bottom("ftr")
             .frame(egui::Frame::new().fill(theme::CHROME).inner_margin(pad(14, 14, 7, 7)))
@@ -534,8 +550,11 @@ impl eframe::App for TrayApp {
                 theme::lock_width(ui);
                 ui.horizontal(|ui| {
                     let clients = st.as_ref().map(|v| api::n(v, "clients")).unwrap_or(0);
+                    let active_lbl = st.as_ref().map(|v| s(v, "active_client_label")).unwrap_or("");
                     let (c, t) = if !reachable {
                         (theme::AMBER, "Manager not running".to_string())
+                    } else if clients > 0 && !active_lbl.is_empty() {
+                        (theme::GREEN, format!("{active_lbl} connected"))
                     } else if clients == 1 {
                         (theme::GREEN, "1 J2534 client connected".to_string())
                     } else if clients > 1 {
@@ -545,12 +564,22 @@ impl eframe::App for TrayApp {
                     };
                     theme::dot(ui, c, 3.5);
                     ui.label(egui::RichText::new(t).size(11.0).color(theme::MUTED));
-                    let mv = st.as_ref().filter(|v| reachable && views::is_connected(v)).map(|v| api::n(v, "vbatt_mv")).unwrap_or(0);
+                    let mv = st
+                        .as_ref()
+                        .filter(|v| reachable && views::is_connected(v))
+                        .map(|v| api::n(v, "vbatt_mv"))
+                        .unwrap_or(0);
                     if mv > 0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let volts = mv as f32 / 1000.0;
                             let vcol = if volts >= 12.0 { theme::GREEN } else { theme::AMBER };
-                            ui.label(egui::RichText::new(format!("{volts:.2} V")).monospace().size(11.0).strong().color(vcol));
+                            ui.label(
+                                egui::RichText::new(format!("{volts:.2} V"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .strong()
+                                    .color(vcol),
+                            );
                         });
                     }
                 });
@@ -562,26 +591,73 @@ impl eframe::App for TrayApp {
                     egui::Frame::new().inner_margin(pad(14, 14, 10, 14)).show(ui, |ui| {
                         theme::lock_width(ui);
                         views::notices(ui, &self.api, reachable, busy.as_deref(), error.as_deref(), starting);
-                        let Some(st) = st.as_ref() else { return };
-                        match self.tab {
-                            Tab::Adapters => {
-                                let busy = busy.is_some() || !reachable;
-                                if views::adapters_tab(ui, &self.api, st, opts.as_ref(), busy, &mut self.tab, &mut self.vs) {
-                                    self.api.load_options();
+                        let is_busy = busy.is_some() || !reachable;
+                        if !views::render_page(
+                            ui,
+                            &self.api,
+                            st.as_ref(),
+                            opts.as_ref(),
+                            clients_data.as_ref(),
+                            client_cfg.as_ref(),
+                            client_notice.as_deref(),
+                            is_busy,
+                            self.tab,
+                            &mut self.prefs,
+                            &mut self.vs,
+                            &mut actions,
+                        ) {
+                            let Some(st) = st.as_ref() else { return };
+                            match self.tab {
+                                Tab::Status => {
+                                    views::status_tab(ui, &self.api, st, is_busy, &self.prefs, &mut self.tab, &mut self.vs);
+                                }
+                                Tab::Adapters => {
+                                    views::adapters_tab(ui, &self.api, st, is_busy, &self.prefs, &mut self.vs);
+                                }
+                                Tab::Clients => {
+                                    views::clients_tab(
+                                        ui,
+                                        &self.api,
+                                        st,
+                                        clients_data.as_ref(),
+                                        &self.prefs,
+                                        &mut self.vs,
+                                    );
                                 }
                             }
-                            Tab::Pins => views::pins_tab(ui, &self.api, st, &mut self.vs),
-                            Tab::Settings => {
-                                if views::settings_tab(ui, &self.api, opts.as_ref(), &mut self.prefs) {
-                                    self.prefs.save();
-                                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level_for(&self.prefs)));
-                                }
-                            }
-                            Tab::Log => views::log_tab(ui, &self.api, st, &mut self.vs),
                         }
                     });
                 });
             });
+
+        // Floating overflow popover and compact modal popovers (Bench / Serial)
+        let is_busy = busy.is_some() || !reachable;
+        views::overflow_popover(
+            &ctx,
+            &self.api,
+            st.as_ref(),
+            reachable,
+            is_busy,
+            &mut self.prefs,
+            &mut self.vs,
+            &mut actions,
+        );
+        views::render_popover(&ctx, &self.api, st.as_ref(), is_busy, &mut self.vs);
+
+        if actions.prefs_changed {
+            self.prefs.save();
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level_for(&self.prefs)));
+        }
+        if actions.reload_options {
+            self.api.load_options();
+        }
+        if actions.reload_clients {
+            self.api.load_clients();
+        }
+        if actions.quit {
+            self.on_menu("quit");
+        }
+
         // A crisp edge around the borderless window.
         let r = ctx.content_rect();
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("window-edge")))

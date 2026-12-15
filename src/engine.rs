@@ -182,6 +182,10 @@ struct Slot {
     /// so Android `IPassThruService.getInfo()` never blocks on `slot().device`
     /// during long J2534 operations (audit M-8).
     cached_protocols: Mutex<Vec<u32>>,
+    /// Lock-free cache of the latest observed battery voltage in mV (0 = none).
+    /// Updated on every successful `ioctl_read_vbatt()` so UIs can track live
+    /// voltage during active client sessions without issuing extra RPCs.
+    cached_vbatt_mv: AtomicU32,
     /// Optional user-configured `J1962_PINS` override enforced inside the single
     /// engine state machine (closing split-brain TopScan desync I-042, T-079).
     pin_override: Mutex<Option<u32>>,
@@ -198,8 +202,14 @@ fn slot() -> &'static Slot {
         persona_pinned: AtomicBool::new(false),
         backend_gen: AtomicU64::new(1),
         cached_protocols: Mutex::new(Vec::new()),
+        cached_vbatt_mv: AtomicU32::new(0),
         pin_override: Mutex::new(None),
     })
+}
+
+/// Latest battery voltage observed by the engine in mV (`0` if unknown).
+pub fn cached_vbatt_mv() -> u32 {
+    slot().cached_vbatt_mv.load(Ordering::Relaxed)
 }
 
 /// True when a backend has already been explicitly installed in this process
@@ -445,6 +455,7 @@ pub fn uninstall_backend() {
     }
     *g = None;
     s.cached_protocols.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    s.cached_vbatt_mv.store(0, Ordering::Relaxed);
     if s.opens.load(Ordering::SeqCst) > 0 {
         s.detached.store(true, Ordering::SeqCst);
     } else {
@@ -608,6 +619,7 @@ impl Device {
         }
         self.backend.close();
         self.open = false;
+        slot().cached_vbatt_mv.store(0, Ordering::Relaxed);
     }
 
     fn stop_all_periodics(&mut self) {
@@ -2067,7 +2079,10 @@ pub fn ioctl_read_vbatt() -> (i32, u32) {
     let mut g = lock_device();
     let d = device!(g => (missing_device_status(), Default::default()));
     match d.backend.read_vbatt_mv() {
-        Ok(mv) => (status::STATUS_NOERROR, mv),
+        Ok(mv) => {
+            slot().cached_vbatt_mv.store(mv, Ordering::Relaxed);
+            (status::STATUS_NOERROR, mv)
+        }
         Err(e) => (e.to_status(), 0),
     }
 }

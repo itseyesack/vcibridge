@@ -27,7 +27,17 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Lock-free cancellation flag toggled by `POST /api/cancel-connect` so an
+/// in-flight Bluetooth connect/handshake aborts cleanly even while the state
+/// mutex is held.
+static CONNECT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn check_connect_cancelled() -> bool {
+    CONNECT_CANCEL.load(Ordering::SeqCst)
+}
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -167,6 +177,8 @@ struct ManagerState {
     serial_number: String,
     status_banner: String,
     vbatt_mv: u32,
+    /// When `vbatt_mv` was last refreshed from hardware (client or keepalive).
+    last_vbatt_at: Instant,
     active_channel: Option<u32>,
     active_protocol: u32,
     active_flags: u32,
@@ -176,6 +188,9 @@ struct ManagerState {
     /// If `Some(pins)`, overrides `J1962_PINS (0x8001)` on every channel/config call.
     pin_override: Option<u32>,
     client_connections: u64,
+    active_client_key: String,
+    active_client_label: String,
+    active_client_persona: String,
     total_frames: u64,
     next_log_id: u64,
     logs: VecDeque<LogEntry>,
@@ -218,6 +233,7 @@ impl ManagerState {
             serial_number: j2534_rpc::device_serial(),
             status_banner: String::new(),
             vbatt_mv: 0,
+            last_vbatt_at: Instant::now() - Duration::from_secs(10),
             active_channel: None,
             active_protocol: 0,
             active_flags: 0,
@@ -226,6 +242,9 @@ impl ManagerState {
             active_channel_pinned: None,
             pin_override: None,
             client_connections: 0,
+            active_client_key: String::new(),
+            active_client_label: String::new(),
+            active_client_persona: String::new(),
             total_frames: 0,
             next_log_id: 1,
             logs: VecDeque::with_capacity(256),
@@ -551,6 +570,7 @@ impl ManagerState {
     /// uses the native IOBluetooth RFCOMM link; everything else keeps the
     /// existing serial/tty path.
     fn connect_adapter(&mut self, key: &str) -> Result<(), String> {
+        CONNECT_CANCEL.store(false, Ordering::SeqCst);
         let Some(a) = self
             .adapters
             .iter()
@@ -633,12 +653,22 @@ impl ManagerState {
     /// same rule as the backend, and the TopScan bootloader check), VBATT,
     /// then record and log.
     fn after_link_open(&mut self, a: &AdapterInfo, how: &str) -> Result<(), String> {
+        if check_connect_cancelled() {
+            self.disconnect();
+            self.status_banner = "Connection cancelled".into();
+            return Err("Connection cancelled".into());
+        }
         self.link_gen = self.link_gen.wrapping_add(1);
         let handshake = self.profile.open_handshake;
         if self
             .send_internal_rpc(DEVICE_CHANNEL, kind::J2534, cmd::OPEN, &handshake)
             .is_err()
         {
+            if check_connect_cancelled() {
+                self.disconnect();
+                self.status_banner = "Connection cancelled".into();
+                return Err("Connection cancelled".into());
+            }
             let _ = self.send_internal_rpc(DEVICE_CHANNEL, kind::J2534, cmd::OPEN, &handshake);
         }
         let mut kind_now = a.kind;
@@ -646,6 +676,11 @@ impl ManagerState {
         // frames for a moment right after a (re)connect (FINDINGS F-034).
         let mut ver = self.send_internal_rpc(DEVICE_CHANNEL, kind::J2534, cmd::READ_VERSION, &[]);
         for _ in 0..3 {
+            if check_connect_cancelled() {
+                self.disconnect();
+                self.status_banner = "Connection cancelled".into();
+                return Err("Connection cancelled".into());
+            }
             if ver.is_ok() {
                 break;
             }
@@ -775,6 +810,7 @@ impl ManagerState {
     }
 
     fn connect_serial(&mut self, do_bt_pair: bool) -> Result<(), String> {
+        CONNECT_CANCEL.store(false, Ordering::SeqCst);
         if !do_bt_pair && self.mode_name() == "hardware" {
             return Ok(());
         }
@@ -1411,6 +1447,7 @@ impl ManagerState {
             && reply.payload.len() >= 4
         {
             self.vbatt_mv = u32::from_le_bytes(reply.payload[0..4].try_into().unwrap());
+            self.last_vbatt_at = Instant::now();
         }
 
         let raw_rx = encode_rpc(
@@ -1836,6 +1873,11 @@ fn handle_session_client(stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
         fn drop(&mut self) {
             if let Ok(mut st) = self.0.lock() {
                 st.client_connections = st.client_connections.saturating_sub(1);
+                if st.client_connections == 0 {
+                    st.active_client_key.clear();
+                    st.active_client_label.clear();
+                    st.active_client_persona.clear();
+                }
             }
         }
     }
@@ -1851,10 +1893,24 @@ fn handle_session_client(stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
         let (persona, connected) = {
             let mut st = st_open.lock().unwrap();
             let resolved_json = st.resolve_client_api(exe_opt, dev_opt, true);
-            let persona = settings::parse(&resolved_json)
+            let parsed = settings::parse(&resolved_json);
+            let key = parsed
+                .as_ref()
+                .and_then(|j| j.get("client_key").and_then(settings::Json::as_str))
+                .unwrap_or(hello_client)
+                .to_string();
+            let label = parsed
+                .as_ref()
+                .and_then(|j| j.get("client_label").and_then(settings::Json::as_str))
+                .unwrap_or(hello_client)
+                .to_string();
+            let persona = parsed
                 .and_then(|j| j.get("persona").cloned())
                 .and_then(|p| vcibridge::profiles::PersonaProfile::from_json(&p).ok())
                 .unwrap_or_else(vcibridge::profiles::standard_j2534_2);
+            st.active_client_key = key;
+            st.active_client_label = label;
+            st.active_client_persona = persona.id.clone();
             if matches!(st.mode, LinkMode::Disconnected) {
                 let _ = st.connect_serial(false);
             }
@@ -1978,7 +2034,7 @@ const OPTIONS: &[OptionDef] = &[
         label: "Listen on all interfaces", help: "Accept J2534 clients from other machines (e.g. a Windows VM).",
         requires: None, overrides_app: false, restart: true },
     OptionDef { key: "auto_match_clients", scope: OptScope::Global, ty: OptType::Bool,
-        label: "Auto-match known software profiles", help: "Automatically apply compatibility personas (e.g. DAS PartJ) to recognized apps. When off, every client receives strict Standard J2534-2 unless manually overridden.",
+        label: "Auto-match app profiles", help: "Automatically apply compatibility profiles (e.g. DAS PartJ) to recognized diagnostic apps. When off, every app receives strict Standard J2534-2 unless overridden.",
         requires: None, overrides_app: false, restart: false },
     OptionDef { key: "auto_connect", scope: OptScope::Adapter, ty: OptType::Bool,
         label: "Auto-connect candidate", help: "May be tried when nothing is bound yet (first run).",
@@ -2324,7 +2380,7 @@ fn build_status_json(st: &ManagerState) -> String {
         "{{\"mode\":\"{}\",\"port\":\"{}\",\"ports\":{},\"ap200_present\":{},\"bt_mac\":\"{}\",\"fw\":\"{}\",\"serial\":\"{}\",\
          \"status_banner\":\"{}\",\"vbatt_mv\":{},\"active_channel\":{},\"active_proto\":\"{}\",\"active_baud\":{},\
          \"active_pins\":\"0x{:04X}\",\"active_pins_desc\":\"{}\",\"pin_override\":{},\
-         \"clients\":{},\"total_frames\":{},\"active_kind\":\"{}\",\"active_label\":\"{}\",\"pin_mux\":{},\"last_adapter\":\"{}\",\"adapters\":{},\"logs\":{}}}",
+         \"clients\":{},\"active_client_label\":\"{}\",\"active_client_persona\":\"{}\",\"total_frames\":{},\"active_kind\":\"{}\",\"active_label\":\"{}\",\"pin_mux\":{},\"last_adapter\":\"{}\",\"adapters\":{},\"logs\":{}}}",
         st.mode_name(),
         json_escape(&st.port_path),
         ports_json,
@@ -2341,6 +2397,8 @@ fn build_status_json(st: &ManagerState) -> String {
         json_escape(&describe_pins(st.active_pins)),
         pin_ovr,
         st.client_connections,
+        json_escape(&st.active_client_label),
+        json_escape(&st.active_client_persona),
         st.total_frames,
         st.active_kind,
         if st.active_kind.is_empty() { "VCI" } else { st.profile.label },
@@ -2410,6 +2468,41 @@ impl ManagerState {
                 self.settings.auto_match_clients,
                 manual,
             );
+            let last_seen = rec.map(|r| r.last_seen_ms).unwrap_or(0);
+            let active = self.client_connections > 0
+                && (self.active_client_key.eq_ignore_ascii_case(&rule.id)
+                    || self.active_client_label.eq_ignore_ascii_case(&rule.label));
+            let (mut installed, mut configured, mut has_backup, mut current_device) =
+                (active || last_seen > 0, active, false, String::new());
+            if let vcibridge::profiles::SetupConfigKind::DasSlaveIni { device_name, paths } = &rule.setup_kind {
+                let mut any_exists = false;
+                let mut any_ours = false;
+                for p in paths {
+                    let path = std::path::Path::new(p);
+                    if path.with_extension("ini.vcibridge.bak").exists() {
+                        has_backup = true;
+                    }
+                    if let Ok(raw) = std::fs::read(path) {
+                        any_exists = true;
+                        let decoded: String = raw.iter().map(|&c| c as char).collect();
+                        if let Some(dev) = extract_partj_device_name(&decoded) {
+                            if dev.eq_ignore_ascii_case(device_name) {
+                                any_ours = true;
+                            }
+                            if current_device.is_empty() {
+                                current_device = dev;
+                            }
+                        }
+                    }
+                }
+                if any_exists {
+                    installed = true;
+                    configured = any_ours;
+                }
+            } else if last_seen > 0 {
+                configured = true;
+            }
+            let needs_setup = installed && !configured;
             clients.push(J::Obj(vec![
                 ("key".into(), J::Str(rule.id.clone())),
                 ("label".into(), J::Str(rule.label.clone())),
@@ -2422,11 +2515,30 @@ impl ManagerState {
                 ("effective_persona".into(), J::Str(resolved.persona.id.clone())),
                 ("source".into(), J::Str(resolved.source.as_str().into())),
                 ("is_standard".into(), J::Bool(resolved.persona.is_standard())),
-                ("last_seen".into(), J::Num(rec.map(|r| r.last_seen_ms).unwrap_or(0) as f64)),
+                ("last_seen".into(), J::Num(last_seen as f64)),
+                (
+                    "exe_names".into(),
+                    J::Arr(rule.exe_names.iter().map(|s| J::Str(s.clone())).collect()),
+                ),
+                (
+                    "device_names".into(),
+                    J::Arr(rule.device_names.iter().map(|s| J::Str(s.clone())).collect()),
+                ),
                 ("setup_kind".into(), rule.setup_kind.to_json()),
                 (
                     "setup_steps".into(),
                     J::Arr(rule.setup_steps.iter().map(|s| J::Str(s.clone())).collect()),
+                ),
+                (
+                    "status".into(),
+                    J::Obj(vec![
+                        ("active".into(), J::Bool(active)),
+                        ("installed".into(), J::Bool(installed)),
+                        ("configured".into(), J::Bool(configured)),
+                        ("needs_setup".into(), J::Bool(needs_setup)),
+                        ("has_backup".into(), J::Bool(has_backup)),
+                        ("current_device".into(), J::Str(current_device)),
+                    ]),
                 ),
             ]));
         }
@@ -2443,6 +2555,8 @@ impl ManagerState {
                 self.settings.auto_match_clients,
                 rec.persona.as_deref(),
             );
+            let active = self.client_connections > 0
+                && self.active_client_key.eq_ignore_ascii_case(&rec.key);
             clients.push(J::Obj(vec![
                 ("key".into(), J::Str(rec.key.clone())),
                 ("label".into(), J::Str(rec.label.clone())),
@@ -2456,8 +2570,21 @@ impl ManagerState {
                 ("source".into(), J::Str(resolved.source.as_str().into())),
                 ("is_standard".into(), J::Bool(resolved.persona.is_standard())),
                 ("last_seen".into(), J::Num(rec.last_seen_ms as f64)),
+                ("exe_names".into(), J::Arr(Vec::new())),
+                ("device_names".into(), J::Arr(Vec::new())),
                 ("setup_kind".into(), vcibridge::profiles::SetupConfigKind::ManualSteps.to_json()),
                 ("setup_steps".into(), J::Arr(Vec::new())),
+                (
+                    "status".into(),
+                    J::Obj(vec![
+                        ("active".into(), J::Bool(active)),
+                        ("installed".into(), J::Bool(true)),
+                        ("configured".into(), J::Bool(true)),
+                        ("needs_setup".into(), J::Bool(false)),
+                        ("has_backup".into(), J::Bool(false)),
+                        ("current_device".into(), J::Str(String::new())),
+                    ]),
+                ),
             ]));
         }
 
@@ -2571,18 +2698,28 @@ impl ManagerState {
                 let mut results = Vec::new();
                 for p in paths {
                     let path = std::path::Path::new(p);
-                    let existing = std::fs::read_to_string(path).ok();
-                    let generated = generate_das_slave_ini(existing.as_deref(), device_name);
-                    let exists = existing.is_some();
+                    let bak = path.with_extension("ini.vcibridge.bak");
+                    let raw_bytes = std::fs::read(path).ok();
+                    let exists = raw_bytes.is_some();
+                    // Decode single-byte Latin-1 losslessly for preview & current-device
+                    // inspection so German umlauts in DAS slave.ini never fail UTF-8 read.
+                    let existing_str = raw_bytes
+                        .as_deref()
+                        .map(|b| b.iter().map(|&c| c as char).collect::<String>());
+                    let current_device = existing_str
+                        .as_deref()
+                        .and_then(extract_partj_device_name)
+                        .unwrap_or_default();
+                    let generated = generate_das_slave_ini(existing_str.as_deref(), device_name);
                     let mut wrote = false;
                     let mut note = String::new();
                     if apply {
-                        if exists {
-                            let bak = path.with_extension("ini.vcibridge.bak");
+                        if let Some(orig) = raw_bytes.as_deref() {
                             if !bak.exists() {
                                 let _ = std::fs::copy(path, &bak);
                             }
-                            match std::fs::write(path, &generated) {
+                            let patched_bytes = patch_partj_slave_ini_bytes(orig, device_name);
+                            match std::fs::write(path, &patched_bytes) {
                                 Ok(()) => {
                                     wrote = true;
                                     note = "Updated (backup saved as .vcibridge.bak)".into();
@@ -2595,9 +2732,12 @@ impl ManagerState {
                             note = "File not present on this machine; copy generated text manually.".into();
                         }
                     }
+                    let has_backup = bak.exists();
                     results.push(J::Obj(vec![
                         ("path".into(), J::Str(p.clone())),
                         ("exists".into(), J::Bool(exists)),
+                        ("has_backup".into(), J::Bool(has_backup)),
+                        ("current_device".into(), J::Str(if wrote { device_name.clone() } else { current_device })),
                         ("wrote".into(), J::Bool(wrote)),
                         ("note".into(), J::Str(note)),
                         ("content".into(), J::Str(generated)),
@@ -2614,6 +2754,47 @@ impl ManagerState {
                 "{} uses guided setup instructions rather than a generated config file",
                 rule.label
             )),
+        }
+    }
+
+    fn restore_client_config(&self, client_id: &str) -> Result<String, String> {
+        use settings::Json as J;
+        use vcibridge::profiles::SetupConfigKind;
+        let rule = self
+            .catalog
+            .client(client_id)
+            .ok_or_else(|| format!("unknown client {client_id:?}"))?;
+        match &rule.setup_kind {
+            SetupConfigKind::DasSlaveIni { paths, .. } => {
+                let mut results = Vec::new();
+                for p in paths {
+                    let path = std::path::Path::new(p);
+                    let bak = path.with_extension("ini.vcibridge.bak");
+                    let mut restored = false;
+                    let note = if bak.exists() {
+                        match std::fs::copy(&bak, path) {
+                            Ok(_) => {
+                                restored = true;
+                                "Restored from .vcibridge.bak".into()
+                            }
+                            Err(e) => format!("Restore failed (may need Administrator): {e}"),
+                        }
+                    } else {
+                        "No .vcibridge.bak backup found".into()
+                    };
+                    results.push(J::Obj(vec![
+                        ("path".into(), J::Str(p.clone())),
+                        ("restored".into(), J::Bool(restored)),
+                        ("note".into(), J::Str(note)),
+                    ]));
+                }
+                Ok(J::Obj(vec![
+                    ("client_id".into(), J::Str(rule.id.clone())),
+                    ("files".into(), J::Arr(results)),
+                ])
+                .to_pretty())
+            }
+            SetupConfigKind::ManualSteps => Err(format!("{} has no managed config backup", rule.label)),
         }
     }
 
@@ -2850,6 +3031,16 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
                 Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
             }
         }
+        ("POST", p) if p.starts_with("/api/clients/") && p.ends_with("/restore-config") => {
+            let id = percent_decode(
+                &p["/api/clients/".len()..p.len() - "/restore-config".len()],
+            );
+            let st = state.lock().unwrap();
+            match st.restore_client_config(&id) {
+                Ok(b) => ("200 OK", "application/json", b),
+                Err(e) => ("400 Bad Request", "application/json", format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+            }
+        }
         ("PUT", p) if p.starts_with("/api/clients/") => {
             let key = percent_decode(&p["/api/clients/".len()..]);
             let body = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -2906,6 +3097,11 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
                 body.push_str(&format!(",\"error\":\"{}\"}}", json_escape(&e)));
             }
             ("200 OK", "application/json", body)
+        }
+        ("POST", "/api/cancel-connect") => {
+            // Lock-free: signals any in-flight Bluetooth connect/handshake to abort cleanly.
+            CONNECT_CANCEL.store(true, Ordering::SeqCst);
+            ("200 OK", "application/json", "{\"cancelled\":true}".into())
         }
         ("POST", "/api/disconnect") => {
             let json = {
@@ -3059,897 +3255,155 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
     let _ = stream.flush();
 }
 
-/// Browser UI at `/`: for remote use (`listen_all`, e.g. from a Windows VM)
-/// and platforms without the tray app. The desktop UI is the native tray app
-/// (`tray/`); both use the same HTTP API.
+/// Extract `DeviceName=...` under `[PartJ]` from a Latin-1-decoded `slave.ini`.
+fn extract_partj_device_name(text: &str) -> Option<String> {
+    let mut in_partj = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_partj = t.eq_ignore_ascii_case("[PartJ]");
+        } else if in_partj && t.to_ascii_lowercase().starts_with("devicename=") {
+            let val = t["DeviceName=".len()..].trim().trim_matches('"');
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/// Patch `[PartJ] DeviceName="..."` in raw `slave.ini` bytes without mangling
+/// single-byte Latin-1 characters (such as German umlauts in comments).
+fn patch_partj_slave_ini_bytes(orig: &[u8], device_name: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(orig.len() + 64);
+    let mut in_partj = false;
+    let mut saw_partj = false;
+    let mut replaced_dev = false;
+    let desired = format!("DeviceName=\"{device_name}\"");
+    for raw_line in orig.split_inclusive(|&b| b == b'\n') {
+        let no_eol = raw_line
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw_line.strip_suffix(b"\n"))
+            .unwrap_or(raw_line);
+        let trimmed: Vec<u8> = no_eol
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .collect();
+        if trimmed.starts_with(b"[") {
+            if in_partj && !replaced_dev {
+                out.extend_from_slice(desired.as_bytes());
+                out.extend_from_slice(b"\r\n");
+                replaced_dev = true;
+            }
+            in_partj = trimmed
+                .split(|&b| b == b']')
+                .next()
+                .map(|s| s.eq_ignore_ascii_case(b"[PartJ"))
+                .unwrap_or(false);
+            if in_partj {
+                saw_partj = true;
+            }
+            out.extend_from_slice(raw_line);
+        } else if in_partj
+            && trimmed.len() >= 11
+            && trimmed[..11].eq_ignore_ascii_case(b"devicename=")
+        {
+            out.extend_from_slice(desired.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            replaced_dev = true;
+        } else {
+            out.extend_from_slice(raw_line);
+        }
+    }
+    if !saw_partj {
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n[PartJ]\r\nPassThruVersion=\"04.04\"\r\n");
+        out.extend_from_slice(desired.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    } else if in_partj && !replaced_dev {
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(desired.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Minimal headless status & control page at `/` for Linux/SSH/VM bridging.
+/// The full desktop UI is the native tray app (`vcibridge-tray`), which talks
+/// to the same `/api/*` endpoints.
 const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>VCI Bridge</title>
+<title>VCI Bridge · Headless Status</title>
 <style>
-  :root {
-    --bg: #0c0f14;
-    --surface: #141922;
-    --surface-2: #1b222e;
-    --surface-hover: #232c3b;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.15);
-    --text: #f0f4f8;
-    --muted: #8b98a9;
-    --accent: #3b82f6;
-    --accent-glow: rgba(59, 130, 246, 0.22);
-    --green: #10b981;
-    --green-glow: rgba(16, 185, 129, 0.2);
-    --amber: #f59e0b;
-    --red: #ef4444;
-  }
-  * { box-sizing: border-box; user-select: none; -webkit-font-smoothing: antialiased; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    height: 100vh;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-  }
-  .popout {
-    width: 368px;
-    height: 500px;
-    background: linear-gradient(180deg, #171d27 0%, #11151d 100%);
-    border: 1px solid var(--border-strong);
-    border-radius: 14px;
-    box-shadow: 0 22px 48px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-  body.embedded .popout {
-    width: 100vw;
-    height: 100vh;
-    border: none;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  body.embedded .hdr { padding-top: 12px; }
-
-  /* Header (with space for macOS traffic lights when fullSizeContentView is active) */
-  .hdr {
-    padding: 28px 16px 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    border-bottom: 1px solid var(--border);
-    background: rgba(12, 15, 20, 0.45);
-  }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .status-orb {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--red);
-    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
-    transition: 0.25s ease;
-  }
-  .status-orb.hardware {
-    background: var(--green);
-    box-shadow: 0 0 10px var(--green), 0 0 0 3px var(--green-glow);
-  }
-  .status-orb.mock {
-    background: var(--accent);
-    box-shadow: 0 0 10px var(--accent), 0 0 0 3px var(--accent-glow);
-  }
-  .brand-title { font-size: 13px; font-weight: 700; letter-spacing: -0.01em; }
-  .brand-sub { font-size: 10.5px; color: var(--muted); margin-top: 1px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-
-  .pill-badge {
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-  }
-  .pill-badge.hardware { background: var(--green-glow); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
-  .pill-badge.mock { background: var(--accent-glow); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.4); }
-  .pill-badge.disconnected { background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
-
-  /* Segmented Control Tabs */
-  .nav-wrap { padding: 8px 14px; background: rgba(12, 15, 20, 0.3); border-bottom: 1px solid var(--border); }
-  .segmented {
-    display: grid;
-    /* as many equal columns as visible tabs (Pins hides without a pin mux) */
-    grid-auto-flow: column;
-    grid-auto-columns: 1fr;
-    background: #0c0f14;
-    padding: 3px;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-  }
-  .seg-btn {
-    background: transparent;
-    border: none;
-    color: var(--muted);
-    padding: 5px 0;
-    font-size: 11.5px;
-    font-weight: 600;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: 0.15s ease;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-  }
-  .seg-btn:hover { color: var(--text); }
-  .seg-btn.active {
-    background: var(--surface-2);
-    color: var(--text);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4), 0 0 0 1px var(--border);
-  }
-  .count-pill {
-    font-size: 9.5px;
-    padding: 0 5px;
-    border-radius: 99px;
-    background: var(--accent-glow);
-    color: #60a5fa;
-    display: none;
-  }
-  .count-pill.visible { display: inline-block; }
-
-  /* Panels */
-  .panel { display: none; flex: 1; padding: 14px; overflow-y: auto; flex-direction: column; gap: 10px; }
-  .panel.active { display: flex; }
-  .hidden { display: none !important; }
-
-  /* Cards & Controls */
-  .card {
-    background: rgba(20, 25, 34, 0.85);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px;
-  }
-  .card-label {
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-    margin-bottom: 6px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-
-  /* Voltage Hero */
-  .hero-row { display: flex; align-items: baseline; justify-content: space-between; }
-  .vbatt-big { font-size: 24px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: -0.02em; }
-  .vbar-track { height: 5px; background: #0c0f14; border-radius: 99px; overflow: hidden; margin-top: 8px; border: 1px solid var(--border); }
-  .vbar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--green), #34d399); transition: width 0.3s ease; }
-
-  .stat-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 8px 11px;
-    background: rgba(20, 25, 34, 0.7);
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    font-size: 11.5px;
-  }
-  .stat-row.clickable { cursor: pointer; transition: 0.15s; }
-  .stat-row.clickable:hover { background: var(--surface-2); border-color: var(--border-strong); }
-  .stat-key { color: var(--muted); }
-  .stat-val { font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; display: flex; align-items: center; gap: 6px; }
-
-  /* Select input */
-  .select-clean {
-    width: 100%;
-    background: #0c0f14;
-    color: var(--text);
-    border: 1px solid var(--border-strong);
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 11.5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    outline: none;
-  }
-  .select-clean:focus { border-color: var(--accent); }
-
-  /* Buttons */
-  .btn {
-    border: 1px solid var(--border-strong);
-    background: var(--surface-2);
-    color: var(--text);
-    border-radius: 8px;
-    padding: 9px 12px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: 0.15s ease;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    width: 100%;
-  }
-  .btn:hover { background: var(--surface-hover); }
-  .btn:active { transform: translateY(1px); }
-  .btn.primary {
-    background: linear-gradient(180deg, #10b981 0%, #059669 100%);
-    border-color: rgba(52, 211, 153, 0.5);
-    color: #fff;
-    box-shadow: 0 4px 14px rgba(16, 185, 129, 0.25);
-  }
-  .btn.primary:hover { filter: brightness(1.07); }
-  .btn.accent {
-    background: var(--accent-glow);
-    border-color: rgba(59, 130, 246, 0.55);
-    color: #93c5fd;
-  }
-  .btn.ghost {
-    background: transparent;
-    border-color: var(--border);
-    color: var(--muted);
-    font-size: 11px;
-    padding: 7px 10px;
-  }
-  .btn.ghost:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
-  .btn.danger {
-    background: rgba(239, 68, 68, 0.1);
-    border-color: rgba(239, 68, 68, 0.35);
-    color: #fca5a5;
-  }
-  .btn.danger:hover { background: rgba(239, 68, 68, 0.18); }
-  .btn-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-
-  /* Interactive J1962 OBD-II Connector */
-  .obd-shell {
-    background: #0c0f14;
-    border: 1.5px solid var(--border-strong);
-    border-radius: 10px 10px 16px 16px;
-    padding: 9px;
-    display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    gap: 4px;
-  }
-  .pin {
-    text-align: center;
-    padding: 6px 1px;
-    border-radius: 5px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    font-size: 8.5px;
-    color: var(--muted);
-    cursor: pointer;
-    transition: 0.12s ease;
-  }
-  .pin:hover { border-color: var(--border-strong); color: var(--text); }
-  .pin .pnum { font-weight: 700; display: block; font-size: 10px; color: var(--text); margin-bottom: 1px; }
-  .pin.active {
-    background: var(--green-glow);
-    border-color: var(--green);
-    color: #34d399;
-    box-shadow: 0 0 8px rgba(16, 185, 129, 0.25);
-  }
-  .pin.active .pnum { color: #34d399; }
-  .pin.locked {
-    background: var(--accent-glow);
-    border-color: var(--accent);
-    color: #93c5fd;
-  }
-  .pin.locked .pnum { color: #93c5fd; }
-
-  .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .chip {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: 7px;
-    padding: 7px 9px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    text-align: left;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    transition: 0.12s;
-  }
-  .chip span.sub { font-size: 9.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .chip:hover { background: var(--surface-2); border-color: var(--border-strong); }
-  .chip.active {
-    background: var(--accent-glow);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  .chip.active span.sub { color: #93c5fd; }
-
-  /* Monitor Log */
-  .empty-state {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    color: var(--muted);
-    font-size: 11.5px;
-    text-align: center;
-    padding: 24px;
-    gap: 6px;
-  }
-  .log-list { display: flex; flex-direction: column; gap: 5px; flex: 1; overflow-y: auto; }
-  .log-item {
-    background: rgba(12, 15, 20, 0.75);
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 7px 9px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10px;
-    cursor: pointer;
-  }
-  .log-item:hover { border-color: var(--border-strong); }
-  .log-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
-  .tag { padding: 1px 5px; border-radius: 4px; font-size: 9px; font-weight: 700; margin-right: 5px; }
-  .tag.TX { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
-  .tag.RX { background: rgba(16, 185, 129, 0.18); color: #34d399; }
-  .tag.SYS { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
-  .log-det { color: var(--muted); word-break: break-all; line-height: 1.35; }
-  .log-hex { display: none; margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--border); color: #60a5fa; word-break: break-all; font-size: 9.5px; }
-  .log-item.expanded .log-hex { display: block; }
-
-  footer {
-    padding: 8px 14px;
-    border-top: 1px solid var(--border);
-    background: rgba(12, 15, 20, 0.6);
-    font-size: 10px;
-    color: var(--muted);
-    display: flex;
-    justify-content: space-between;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
+  :root { color-scheme: dark; --bg:#0c0f14; --card:#141922; --b:rgba(255,255,255,.1); --t:#f0f4f8; --m:#8b98a9; --g:#10b981; --a:#3b82f6; --w:#f59e0b; --r:#ef4444; }
+  *{box-sizing:border-box} body{margin:0;padding:24px 16px;background:var(--bg);color:var(--t);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;justify-content:center}
+  main{width:100%;max-width:440px;display:flex;flex-direction:column;gap:12px}
+  .card{background:var(--card);border:1px solid var(--b);border-radius:10px;padding:12px 14px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  h1{margin:0;font-size:16px} .sub{color:var(--m);font-size:11.5px}
+  .badge{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--b)}
+  .live{color:var(--g);border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1)}
+  .sim{color:#93c5fd;border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.12)}
+  .off{color:var(--m)}
+  .kv{display:flex;justify-content:space-between;padding:5px 0;border-top:1px solid var(--b);font-size:12px}
+  .kv:first-child{border-top:0} .kv span:first-child{color:var(--m)}
+  .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+  .btn{background:#1b222e;color:var(--t);border:1px solid var(--b);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}
+  .btn.p{background:var(--a);border-color:var(--a)} .btn.d{color:#fca5a5;border-color:rgba(239,68,68,.35)}
+  .list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+  .item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--b);border-radius:8px;background:#10151d}
+  .mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--m)}
+  .note{font-size:11px;color:var(--m);text-align:center}
 </style>
 </head>
 <body>
-<script>if (location.search.includes('embed=1')) document.body.classList.add('embedded');</script>
-
-<div class="popout">
-  <div class="hdr">
-    <div class="brand">
-      <span id="hdr-orb" class="status-orb"></span>
-      <div>
-        <div class="brand-title" id="hdr-title">VCI Pass-Through</div>
-        <div class="brand-sub" id="val-fw">SN — · FW —</div>
-      </div>
-    </div>
-    <span id="mode-badge" class="pill-badge disconnected">Offline</span>
+<main>
+  <div class="card row">
+    <div><h1 id="title">VCI Bridge</h1><div class="sub" id="sub">Headless connection manager</div></div>
+    <span class="badge off" id="badge">Offline</span>
   </div>
-
-  <div class="nav-wrap">
-    <div class="segmented" role="tablist">
-      <button class="seg-btn active" id="tabbtn-status" onclick="switchTab('status')">Status</button>
-      <button class="seg-btn" id="tabbtn-pins" onclick="switchTab('pins')">Pins</button>
-      <button class="seg-btn" id="tabbtn-settings" onclick="switchTab('settings')">Settings</button>
-      <button class="seg-btn" id="tabbtn-monitor" onclick="switchTab('monitor')">
-        Log <span class="count-pill" id="val-fcount">0</span>
-      </button>
-    </div>
+  <div class="card" id="live" style="display:none">
+    <div class="row"><span class="sub">VEHICLE SUPPLY</span><button class="btn d" onclick="post('/api/disconnect')">Disconnect</button></div>
+    <div class="v" id="vbatt">--.-- V</div>
+    <div class="kv"><span>Channel</span><span id="ch">Idle</span></div>
+    <div class="kv"><span>Pins</span><span id="pins">—</span></div>
+    <div class="kv"><span>Client</span><span id="client">None</span></div>
   </div>
-
-  <!-- TAB 1: CONNECTION & LIVE TELEMETRY -->
-  <div class="panel active" id="panel-status">
-
-    <!-- STATE A: DISCONNECTED VIEW -->
-    <div id="view-disconnected" style="display:flex;flex-direction:column;gap:10px;flex:1">
-      <button class="btn primary" id="btn-connect" onclick="api('/api/connect-serial')">Connect</button>
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 2px 0">
-        <span style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">Adapters</span>
-        <button class="btn ghost" style="width:auto;padding:2px 8px;font-size:10.5px" onclick="api('/api/scan')">Rescan</button>
-      </div>
-      <div id="adapter-list" style="display:flex;flex-direction:column;gap:6px"></div>
-      <div id="adapter-empty" class="hidden" style="text-align:center;font-size:11px;color:var(--muted);padding:8px 0">
-        No adapters known yet. Pair one below, or Rescan.
-      </div>
-      <button class="btn ghost" id="btn-pair-connect" onclick="pairAndConnect()">Pair New Adapter…</button>
-      <details class="card" style="padding:8px 10px">
-        <summary style="font-size:11px;color:var(--muted);cursor:pointer">Serial / cable port (advanced)</summary>
-        <div class="card-label" style="margin-top:6px">
-          <span>Port</span>
-          <span id="port-detect-badge" style="color:var(--green)"></span>
-        </div>
-        <select id="hdr-port-sel" class="select-clean" onchange="setPort(this.value)"></select>
-        <button class="btn hidden" id="btn-direct-serial" style="margin-top:6px" onclick="api('/api/connect-serial')">
-          Connect Selected Port
-        </button>
-      </details>
-      <div id="status-banner" class="hidden" style="font-size:11px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:#fcd34d;line-height:1.35"></div>
-
-      <div style="margin-top:auto;display:flex;flex-direction:column;gap:6px">
-        <div style="text-align:center;font-size:10.5px;color:var(--muted)">No vehicle plugged in?</div>
-        <button class="btn ghost" onclick="api('/api/connect-mock')">
-          Start Bench Simulator
-        </button>
-      </div>
-    </div>
-
-    <!-- STATE B: CONNECTED VIEW (Hardware or Bench Sim) -->
-    <div id="view-connected" class="hidden" style="display:flex;flex-direction:column;gap:9px;flex:1">
-      <div class="card">
-        <div class="card-label">
-          <span>OBD-II Pin 16 Supply</span>
-          <span id="vbatt-state" style="color:var(--green)">Nominal</span>
-        </div>
-        <div class="hero-row">
-          <div class="vbatt-big" id="val-vbatt">--.- V</div>
-          <button class="btn ghost" style="width:auto;padding:4px 9px" onclick="api('/api/vbatt')">Refresh</button>
-        </div>
-        <div class="vbar-track"><div class="vbar-fill" id="vbar-fill"></div></div>
-      </div>
-
-      <div class="stat-row">
-        <span class="stat-key">Active Channel</span>
-        <span class="stat-val" id="val-channel-summary">Idle · Ready for J2534</span>
-      </div>
-
-      <div class="stat-row clickable" id="row-pins" onclick="switchTab('pins')" title="Click to configure OBD-II Pin Multiplexer">
-        <span class="stat-key">OBD-II Pin Routing</span>
-        <span class="stat-val">
-          <span id="val-pins-desc">Pins 6+14 (CAN)</span>
-          <span id="val-pin-mode" class="pill-badge hardware" style="padding:1px 6px;font-size:9px">AUTO</span>
-        </span>
-      </div>
-
-      <div class="card" style="padding:10px">
-        <div class="card-label" style="margin-bottom:7px">Quick ECU Probes</div>
-        <div class="btn-row-2">
-          <button class="btn ghost" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=w211_can')">CAN OBD (07E0)</button>
-          <button class="btn ghost" id="btn-probe-sprinter" style="border-color:var(--border-strong);color:var(--text)" onclick="api('/api/quick-test?target=sprinter_esp')">K-Line (P11)</button>
-        </div>
-      </div>
-
-      <details id="other-adapters" class="card" style="padding:8px 10px">
-        <summary style="font-size:11px;color:var(--muted);cursor:pointer">Other adapters (<span id="other-count">0</span>)</summary>
-        <div id="adapter-list-other" style="display:flex;flex-direction:column;gap:6px;margin-top:8px"></div>
-      </details>
-
-      <button class="btn danger" style="margin-top:auto" onclick="api('/api/disconnect')">
-        Disconnect Session
-      </button>
-    </div>
+  <div class="card">
+    <div class="row"><strong>Adapters</strong><div class="row"><button class="btn" onclick="post('/api/scan')">Rescan</button><button class="btn" id="simbtn" onclick="post('/api/connect-mock')">Simulator</button></div></div>
+    <div id="banner" class="sub" style="color:var(--w);margin-top:6px"></div>
+    <div class="list" id="ads"></div>
   </div>
-
-  <!-- TAB 3: ELECTRONIC PIN MULTIPLEXER -->
-  <div class="panel" id="panel-pins">
-    <div class="card" style="padding:10px 12px">
-      <div class="card-label" style="margin-bottom:6px">
-        <span>J1962 Connector (Click Pin to Lock)</span>
-        <strong id="mux-cur-desc" style="color:#34d399;text-transform:none">Pins 6 + 14</strong>
-      </div>
-      <div class="obd-shell" id="obd-pins"></div>
-    </div>
-
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:0 2px">
-      <span style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em">
-        Mercedes / OBD Presets
-      </span>
-      <button id="btn-unlock-pins" class="btn ghost hidden" style="width:auto;padding:3px 8px;font-size:10px;color:#60a5fa;border-color:rgba(59,130,246,0.4)" onclick="setPin('auto')">
-        Unlock (Follow App)
-      </button>
-    </div>
-
-    <label style="display:flex;gap:6px;align-items:center;font-size:11px;color:var(--muted);padding:2px 2px 6px">
-      <input type="checkbox" id="pin-remember"> Remember for this adapter (re-applied on every connect; overrides the application)
-    </label>
-    <div class="preset-grid" id="pin-buttons">
-      <button class="chip" data-pin="0x060E" onclick="setPin('0x060E')">
-        <span>CAN High/Low</span><span class="sub">6+14</span>
-      </button>
-      <button class="chip" data-pin="0x070F" onclick="setPin('0x070F')">
-        <span>OBD-II K+L</span><span class="sub">7+15</span>
-      </button>
-      <button class="chip" data-pin="0x0700" onclick="setPin('0x0700')">
-        <span>Engine CDI</span><span class="sub">Pin 7</span>
-      </button>
-      <button class="chip" data-pin="0x0B00" onclick="setPin('0x0B00')">
-        <span>ESP / ABS</span><span class="sub">Pin 11</span>
-      </button>
-      <button class="chip" data-pin="0x0C00" onclick="setPin('0x0C00')">
-        <span>Airbag / SRS</span><span class="sub">Pin 12</span>
-      </button>
-      <button class="chip" data-pin="0x0D00" onclick="setPin('0x0D00')">
-        <span>Shifter EWM</span><span class="sub">Pin 13</span>
-      </button>
-      <button class="chip" data-pin="0x0100" onclick="setPin('0x0100')">
-        <span>Aux K-Line</span><span class="sub">Pin 1</span>
-      </button>
-      <button class="chip" data-pin="0x0900" onclick="setPin('0x0900')">
-        <span>Aux K-Line</span><span class="sub">Pin 9</span>
-      </button>
-    </div>
-  </div>
-
-  <!-- SETTINGS: rendered from /api/options and /api/clients (docs/MANAGER_OPTIONS.md) -->
-  <div class="panel" id="panel-settings">
-    <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:0 2px 6px">Manager</div>
-    <div class="card" id="opt-global" style="padding:10px 12px"></div>
-    <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:12px 2px 6px">Clients &amp; Software Personas</div>
-    <div id="opt-clients" style="display:flex;flex-direction:column;gap:9px"></div>
-    <div style="font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;padding:12px 2px 6px">Adapters</div>
-    <div id="opt-adapters" style="display:flex;flex-direction:column;gap:9px"></div>
-    <div id="opt-error" class="hidden" style="color:#f87171;font-size:11px;padding:6px 2px"></div>
-  </div>
-
-  <!-- TAB 3: MONITOR -->
-  <div class="panel" id="panel-monitor">
-    <div id="monitor-toolbar" class="hidden" style="display:flex;justify-content:space-between;align-items:center">
-      <span style="font-size:10.5px;color:var(--muted)">Click any frame to inspect raw hex</span>
-      <button class="btn ghost" style="width:auto;padding:3px 8px;font-size:10px" onclick="api('/api/clear-log')">Clear</button>
-    </div>
-    <div id="monitor-empty" class="empty-state">
-      <div style="font-size:20px;opacity:0.4">⇄</div>
-      <div>No J2534 RPC traffic recorded yet.</div>
-      <div style="font-size:10.5px;opacity:0.75">Frames will stream here automatically when DAS, Xentry, or a probe connects.</div>
-    </div>
-    <div class="log-list hidden" id="log-body"></div>
-  </div>
-
-  <footer>
-    <span>Bridge 127.0.0.1:25340</span>
-    <span id="ftr-clients">Idle</span>
-  </footer>
-</div>
-
+  <div class="note">Full UI: use <code>vcibridge-tray</code> on desktop or <code>vcibridge-manager config</code> from CLI.</div>
+</main>
 <script>
-const PIN_SHORT = {
-  1:"K", 2:"VPW", 3:"K", 4:"GND", 5:"GND", 6:"CANH", 7:"K", 8:"K",
-  9:"K", 10:"PWM", 11:"ESP", 12:"SRS", 13:"EWM", 14:"CANL", 15:"L", 16:"+12V"
-};
-const PIN_CLICK_MAP = {
-  1:"0x0100", 3:"0x0300", 6:"0x060E", 7:"0x0700", 8:"0x0800",
-  9:"0x0900", 11:"0x0B00", 12:"0x0C00", 13:"0x0D00", 14:"0x060E", 15:"0x070F"
-};
-function switchTab(name) {
-  ['status','pins','settings','monitor'].forEach(t => {
-    document.getElementById('tabbtn-' + t).classList.toggle('active', t === name);
-    document.getElementById('panel-' + t).classList.toggle('active', t === name);
-  });
-  if (name === 'settings') loadOptions();
+async function post(u){const r=await fetch(u,{method:'POST'});render(await r.json());}
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function render(st){
+  const conn=st.mode==='hardware'||st.mode==='mock';
+  document.getElementById('title').textContent=conn?(st.mode==='mock'?'Bench Simulator':st.active_label):'VCI Bridge';
+  document.getElementById('sub').textContent=conn?(st.mode==='mock'?'Simulated ECU':'FW '+st.fw+' · '+st.bt_mac):'Headless connection manager';
+  const b=document.getElementById('badge');
+  b.textContent=st.mode==='hardware'?'Connected':(st.mode==='mock'?'Simulator':'Offline');
+  b.className='badge '+(st.mode==='hardware'?'live':(st.mode==='mock'?'sim':'off'));
+  document.getElementById('live').style.display=conn?'block':'none';
+  document.getElementById('vbatt').textContent=st.vbatt_mv?(st.vbatt_mv/1000).toFixed(2)+' V':'--.-- V';
+  document.getElementById('ch').textContent=(st.active_proto&&st.active_proto!=='NONE')?(st.active_proto+' · '+(st.active_baud/1000)+'k'):'Idle';
+  document.getElementById('pins').textContent=(st.active_pins_desc||st.active_pins)+(st.pin_override?' (locked)':'');
+  document.getElementById('client').textContent=st.clients>0?((st.active_client_label||st.clients+' connected')+(st.active_client_persona?' ('+st.active_client_persona+')':'')):'None';
+  document.getElementById('banner').textContent=st.status_banner||'';
+  document.getElementById('simbtn').style.display=st.mode==='mock'?'none':'inline-block';
+  const ads=(st.adapters||[]).filter(a=>a.mac||a.port);
+  document.getElementById('ads').innerHTML=ads.length?ads.map(a=>`<div class="item"><div><strong>${esc(a.label||a.kind)}</strong> <span class="mono">${esc(a.name)}</span><div class="mono">${esc(a.mac||a.port)}</div></div>${a.connected?'<span class="badge live">Live</span>':`<button class="btn p" onclick="post('/api/connect-adapter?key='+encodeURIComponent('${esc(a.mac||a.name)}'))">${conn?'Switch':'Connect'}</button>`}</div>`).join(''):'<div class="sub">No adapters found yet. Click Rescan.</div>';
 }
-
-// ---- Settings tab: everything below is generated from /api/options ----
-const PIN_PRESETS = [
-  ['', 'Follow the application'], ['0x060E', 'CAN 6+14'], ['0x070F', 'OBD K+L 7+15'],
-  ['0x0700', 'K-Line pin 7'], ['0x0B00', 'ESP/ABS pin 11'], ['0x0C00', 'Airbag pin 12'],
-  ['0x0D00', 'Shifter EWM pin 13'], ['0x0100', 'Aux K pin 1'], ['0x0900', 'Aux K pin 9'],
-];
-let OPTS = null;
-let CLIENTS = null;
-function esc(t) { return String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-async function loadOptions() {
-  try { OPTS = await (await fetch('/api/options')).json(); renderOptions(); } catch (e) {}
-  try { CLIENTS = await (await fetch('/api/clients')).json(); renderClients(); } catch (e) {}
-}
-async function setClientPersona(key, persona) {
-  const r = await fetch('/api/clients/' + encodeURIComponent(key), {
-    method: 'PUT',
-    body: JSON.stringify({ persona: persona || null })
-  });
-  const j = await r.json();
-  const err = document.getElementById('opt-error');
-  err.classList.toggle('hidden', !j.error);
-  err.textContent = j.error || '';
-  if (!j.error) { CLIENTS = j; renderClients(); }
-}
-async function genClientConfig(id, apply, btnEl) {
-  const r = await fetch('/api/clients/' + encodeURIComponent(id) + '/generate-config', {
-    method: 'POST',
-    body: JSON.stringify({ apply: !!apply })
-  });
-  const j = await r.json();
-  const box = btnEl && btnEl.closest('details') ? btnEl.closest('details').querySelector('.cfg-out') : null;
-  if (!box) return;
-  if (j.error) { box.textContent = 'Error: ' + j.error; box.classList.remove('hidden'); return; }
-  box.textContent = (j.files || []).map(f =>
-    f.path + (f.wrote ? ' [UPDATED]' : f.exists ? ' [found]' : ' [not on this host]') +
-    (f.note ? ' — ' + f.note : '') + '\n' + f.content
-  ).join('\n---\n');
-  box.classList.remove('hidden');
-}
-function renderClients() {
-  const el = document.getElementById('opt-clients');
-  if (!el || !CLIENTS) return;
-  const personas = CLIENTS.personas || [];
-  el.innerHTML = (CLIENTS.clients || []).map(c => {
-    const key = esc(c.key);
-    const badge = c.is_standard
-      ? '<span style="font-size:10px;color:#34d399">standard</span>'
-      : '<span style="font-size:10px;color:#fbbf24">' + esc(c.effective_persona) + ' (' + esc(c.source) + ')</span>';
-    const opts = '<option value="" ' + (!c.manual_persona ? 'selected' : '') + '>' +
-      (CLIENTS.auto_match_clients ? 'Auto (' + esc(c.recommended_persona) + ')' : 'Default (standard-j2534-2)') +
-      '</option>' + personas.map(p =>
-        '<option value="' + esc(p.id) + '" ' + (c.manual_persona === p.id ? 'selected' : '') + '>' + esc(p.label) + '</option>'
-      ).join('');
-    const steps = (c.setup_steps || []).map(s => '<li>' + esc(s) + '</li>').join('');
-    const genBtns = c.setup_kind && c.setup_kind.kind === 'das_slave_ini'
-      ? '<div style="display:flex;gap:6px;margin-top:6px">' +
-          '<button class="btn ghost" style="width:auto;padding:2px 8px;font-size:10.5px" data-key="' + key + '" onclick="genClientConfig(this.dataset.key, false, this)">Preview slave.ini</button>' +
-          '<button class="btn primary" style="width:auto;padding:2px 8px;font-size:10.5px" data-key="' + key + '" onclick="genClientConfig(this.dataset.key, true, this)">Apply slave.ini</button>' +
-        '</div><pre class="cfg-out hidden" style="margin-top:6px;padding:6px;background:rgba(15,23,42,0.7);border-radius:4px;font-size:10px;overflow-x:auto;white-space:pre-wrap"></pre>'
-      : '';
-    const setup = (steps || genBtns)
-      ? '<details style="margin-top:6px"><summary style="font-size:10.5px;color:var(--muted);cursor:pointer">Setup instructions &amp; config</summary>' +
-          (steps ? '<ol style="margin:4px 0 0 16px;padding:0;font-size:10.5px;color:var(--muted)">' + steps + '</ol>' : '') +
-          genBtns + '</details>'
-      : '';
-    return '<div class="card" style="padding:10px 12px">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
-        '<div><strong>' + esc(c.label) + '</strong> ' + badge + '</div>' +
-        '<select style="max-width:170px" data-key="' + key + '" onchange="setClientPersona(this.dataset.key, this.value)">' + opts + '</select>' +
-      '</div>' + setup + '</div>';
-  }).join('');
-}
-async function putOpt(url, obj) {
-  const r = await fetch(url, { method: 'PUT', body: JSON.stringify(obj) });
-  const j = await r.json();
-  const err = document.getElementById('opt-error');
-  err.classList.toggle('hidden', !j.error);
-  err.textContent = j.error || '';
-  await loadOptions();
-}
-function optRow(def, control, notes) {
-  return `<div style="display:flex;gap:10px;align-items:flex-start;padding:6px 0;border-bottom:1px solid rgba(148,163,184,0.12)">
-    <div style="flex:1"><div style="font-size:12px">${esc(def.label)}</div>
-      <div style="font-size:10.5px;color:var(--muted)">${esc(def.help)}${notes}</div></div>
-    <div>${control}</div></div>`;
-}
-function renderOptions() {
-  if (!OPTS) return;
-  const schema = OPTS.schema || [];
-  const ads = OPTS.adapters || [];
-  // Manager (global) options
-  document.getElementById('opt-global').innerHTML = schema.filter(d => d.scope === 'global').map(d => {
-    const cur = (OPTS.global[d.key] || {});
-    const by = cur.overridden_by;
-    let control = '';
-    if (d.type === 'bool') {
-      control = `<input type="checkbox" ${cur.value ? 'checked' : ''} ${by ? 'disabled' : ''}
-        onchange="putOpt('/api/options', {'${d.key}': this.checked})">`;
-    } else if (d.type === 'bind') {
-      const opts = [['last_used', 'Last used adapter']].concat(ads.map(a => [a.mac, a.label + ' ' + a.mac]));
-      control = `<select ${by ? 'disabled' : ''} onchange="putOpt('/api/options', {'bind': this.value})">` +
-        opts.map(([v, t]) => `<option value="${esc(v)}" ${v === cur.value ? 'selected' : ''}>${esc(t)}</option>`).join('') + `</select>`;
-    }
-    let notes = '';
-    if (by) notes += ` <b style="color:#fbbf24">Set by ${esc(by)}.</b>`;
-    if (d.restart) notes += ' Applies after a restart.';
-    return optRow(d, control, notes);
-  }).join('');
-  // Per-adapter options (only those the adapter's capabilities allow)
-  document.getElementById('opt-adapters').innerHTML = ads.map(a => {
-    const key = encodeURIComponent(a.mac);
-    const rows = schema.filter(d => d.scope === 'adapter' && a.options[d.key]).map(d => {
-      const cur = a.options[d.key];
-      let control = '', notes = '';
-      if (d.type === 'bool') {
-        control = `<input type="checkbox" ${cur.value ? 'checked' : ''}
-          onchange="putOpt('/api/adapters/${key}/options', {'${d.key}': this.checked})">`;
-      } else if (d.type === 'pins') {
-        const sel = cur.session || cur.value || '';
-        control = `<select id="pins-${key}">` + PIN_PRESETS.map(([v, t]) =>
-            `<option value="${v}" ${v === sel ? 'selected' : ''}>${esc(t)}</option>`).join('') + `</select>
-          <label style="font-size:10.5px;display:block;margin-top:4px"><input type="checkbox" id="rem-${key}" ${cur.value ? 'checked' : ''}> remember</label>
-          <button class="btn ghost" style="width:auto;padding:2px 8px;margin-top:4px" onclick="
-            const v = document.getElementById('pins-${key}').value;
-            putOpt('/api/adapters/${key}/options', {'pin_override': v || null, 'remember': document.getElementById('rem-${key}').checked})">Apply</button>`;
-        notes = (cur.value ? ` Remembered: ${esc(cur.value)}.` : '') + (cur.session ? ` Active now: ${esc(cur.session)}.` : '');
-      }
-      if (d.overrides_app) notes += ' <b style="color:#fbbf24">Overrides the application.</b>';
-      return optRow(d, control, notes);
-    }).join('');
-    const fw = a.firmware ? `<div style="font-size:10.5px;color:var(--muted)">Firmware ${esc(a.firmware.version || '?')} · ${esc(a.firmware.state)}</div>` : '';
-    return `<div class="card" style="padding:10px 12px">
-      <div style="display:flex;gap:8px;align-items:baseline"><strong>${esc(a.label)}</strong>
-        <span style="font-size:10.5px;color:var(--muted)">${esc(a.name)} · ${esc(a.mac)}</span>
-        ${a.connected ? '<span style="font-size:10px;color:#34d399">connected</span>' : ''}
-        ${OPTS.last_adapter && OPTS.last_adapter.toUpperCase().replace(/-/g, ':') === a.mac.toUpperCase().replace(/-/g, ':') ? '<span style="font-size:10px;color:#60a5fa">last used</span>' : ''}</div>
-      ${fw}${rows || '<div style="font-size:10.5px;color:var(--muted);padding-top:6px">No adapter-specific options.</div>'}</div>`;
-  }).join('') || '<div style="font-size:11px;color:var(--muted)">No adapters known yet.</div>';
-}
-function lastSeenText(ms) {
-  if (!ms) return 'never';
-  const d = Date.now() - ms;
-  if (d < 60000) return 'just now';
-  if (d < 3600000) return Math.floor(d / 60000) + 'm ago';
-  if (d < 86400000) return Math.floor(d / 3600000) + 'h ago';
-  return Math.floor(d / 86400000) + 'd ago';
-}
-function adapterRow(a, action) {
-  // Compact row for the 380 px flyout: name, kind, short details, one button.
-  const key = encodeURIComponent(a.mac || a.name);
-  const n = m => (m || '').toUpperCase().replace(/-/g, ':');
-  const last = n(a.mac) && n(a.mac) === n(window.__lastAdapter);
-  const details = [a.fw ? 'FW ' + a.fw : '', last ? 'last used' : 'seen ' + lastSeenText(a.last_seen)]
-    .filter(Boolean).join(' · ');
-  const btn = '<button class="btn primary" style="width:auto;padding:3px 10px;font-size:11px" onclick="connectAdapter(\'' + key + '\')">' + action + '</button>';
-  return '<div class="card" style="padding:8px 10px" title="' + (a.mac || a.port || '') + (a.caps ? ' · ' + a.caps : '') + '">' +
-    '<div style="display:flex;align-items:center;gap:8px">' +
-      '<div style="flex:1;min-width:0">' +
-        '<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (a.label || a.kind) +
-          ' <span style="font-weight:400;color:var(--muted);font-size:10.5px">' + (a.name || '') + '</span></div>' +
-        '<div style="font-size:10.5px;color:var(--muted);margin-top:2px">' + details + '</div>' +
-      '</div>' + btn +
-    '</div></div>';
-}
-function renderAdapters(st) {
-  window.__lastAdapter = st.last_adapter;
-  const ad = (Array.isArray(st.adapters) ? st.adapters : []).filter(a => a.mac || a.port);
-  // Disconnected: the full list, connect on click.
-  const list = document.getElementById('adapter-list');
-  document.getElementById('adapter-empty').classList.toggle('hidden', ad.length > 0);
-  const all = ad.map(a => adapterRow(a, 'Connect')).join('');
-  if (list.innerHTML !== all) list.innerHTML = all;
-  // Connected: everything except the active adapter, folded into a drawer.
-  const others = ad.filter(a => !a.connected);
-  document.getElementById('other-adapters').classList.toggle('hidden', others.length === 0);
-  document.getElementById('other-count').textContent = others.length;
-  const o = others.map(a => adapterRow(a, 'Switch')).join('');
-  const ol = document.getElementById('adapter-list-other');
-  if (ol.innerHTML !== o) ol.innerHTML = o;
-}
-async function connectAdapter(key) {
-  await api('/api/connect-adapter?key=' + key);
-}
-function renderPins(hexStr, isLocked) {
-  const v = parseInt(hexStr, 16) || 0;
-  const p1 = (v >> 8) & 0xff, p2 = v & 0xff;
-  const el = document.getElementById('obd-pins');
-  el.innerHTML = '';
-  for (let i = 1; i <= 16; i++) {
-    const d = document.createElement('div');
-    let cls = 'pin';
-    if (i === p1 || i === p2) cls += isLocked ? ' locked' : ' active';
-    d.className = cls;
-    d.innerHTML = `<span class="pnum">${i}</span>${PIN_SHORT[i] || ''}`;
-    if (PIN_CLICK_MAP[i]) {
-      d.onclick = () => setPin(PIN_CLICK_MAP[i]);
-      d.title = 'Lock pin ' + i;
-    }
-    el.appendChild(d);
-  }
-}
-async function api(path) {
-  const r = await fetch(path, { method: 'POST' });
-  updateUi(await r.json());
-}
-async function pairAndConnect() {
-  const btn = document.getElementById('btn-pair-connect');
-  const sb = document.getElementById('status-banner');
-  btn.textContent = 'Scanning & Pairing Bluetooth…';
-  btn.disabled = true;
-  sb.textContent = 'Scanning Bluetooth Classic for supported VCIs and pairing…';
-  sb.classList.remove('hidden');
-  try {
-    await api('/api/connect-serial?pair=1');
-  } finally {
-    btn.textContent = 'Pair New Adapter…';
-    btn.disabled = false;
-  }
-}
-function setPin(p) {
-  const rem = document.getElementById('pin-remember');
-  api('/api/pin-override?pins=' + p + (rem && rem.checked ? '&remember=1' : ''));
-}
-function setPort(p) { api('/api/set-port?port=' + encodeURIComponent(p)); }
-function updateUi(st) {
-  const isConn = st.mode === 'hardware' || st.mode === 'mock';
-  document.getElementById('view-disconnected').classList.toggle('hidden', isConn);
-  document.getElementById('view-connected').classList.toggle('hidden', !isConn);
-
-  const kindLabel = st.active_label || 'VCI';
-  document.getElementById('hdr-title').textContent = isConn && st.mode !== 'mock' ? kindLabel : 'VCI Bridge';
-  const b = document.getElementById('mode-badge');
-  b.className = 'pill-badge ' + st.mode;
-  b.textContent = st.mode === 'hardware' ? kindLabel + ' Live' : (st.mode === 'mock' ? 'Bench Sim' : 'Offline');
-  document.getElementById('hdr-orb').className = 'status-orb ' + st.mode;
-  document.getElementById('val-fw').textContent = !isConn ? 'Not connected'
-    : st.mode === 'mock' ? 'Bench simulator'
-    : 'FW ' + st.fw + (st.serial && st.serial !== 'UNKNOWN' ? ' · SN ' + st.serial : '');
-
-  renderAdapters(st);
-
-  // Port selector & detection state
-  const sel = document.getElementById('hdr-port-sel');
-  if (sel && Array.isArray(st.ports)) {
-    const curHtml = st.ports.map(p => `<option value="${p}" ${p === st.port ? 'selected' : ''}>${p}</option>`).join('');
-    if (sel.innerHTML !== curHtml) sel.innerHTML = curHtml;
-  }
-  document.getElementById('port-detect-badge').textContent = st.ap200_present ? '● Port ready' : '';
-  {
-    // Adapter-agnostic connect: names the adapter the binding will use.
-    const ads = (st.adapters || []).filter(a => a.mac);
-    const n = m => (m || '').toUpperCase().replace(/-/g, ':');
-    const last = ads.find(a => n(a.mac) === n(st.last_adapter));
-    document.getElementById('btn-connect').textContent = last ? 'Connect ' + last.label : 'Connect';
-    // Pin routing and pin-specific probes only for adapters with a pin mux.
-    const mux = st.pin_mux !== false;
-    document.getElementById('row-pins').classList.toggle('hidden', !mux);
-    document.getElementById('btn-probe-sprinter').classList.toggle('hidden', !mux);
-  }
-  document.getElementById('btn-direct-serial').classList.toggle('hidden', !st.ap200_present);
-  const sb = document.getElementById('status-banner');
-  if (sb) {
-    sb.textContent = st.status_banner || '';
-    sb.classList.toggle('hidden', !st.status_banner);
-  }
-
-  // Connected telemetry
-  const volts = st.vbatt_mv ? (st.vbatt_mv / 1000) : 0;
-  document.getElementById('val-vbatt').textContent = volts ? volts.toFixed(2) + ' V' : '--.- V';
-  const pct = Math.max(0, Math.min(100, ((volts - 11.0) / 3.8) * 100));
-  document.getElementById('vbar-fill').style.width = (volts ? pct : 0) + '%';
-  document.getElementById('vbatt-state').textContent = volts >= 13.2 ? 'Charging / Nominal' : (volts >= 12.0 ? 'Ignition On' : 'Low / Idle');
-
-  const chSummary = (st.active_proto && st.active_proto !== 'NONE')
-    ? `${st.active_proto} · ${(st.active_baud / 1000).toFixed(1).replace('.0','')}k`
-    : 'Idle · Ready for J2534';
-  document.getElementById('val-channel-summary').textContent = chSummary;
-
-  const isLocked = !!st.pin_override;
-  document.getElementById('val-pins-desc').textContent = st.active_pins_desc;
-  const pm = document.getElementById('val-pin-mode');
-  pm.textContent = isLocked ? 'LOCKED' : 'AUTO';
-  pm.className = 'pill-badge ' + (isLocked ? 'mock' : 'hardware');
-
-  document.getElementById('mux-cur-desc').textContent = st.active_pins_desc + (isLocked ? ' (Locked)' : ' (Auto)');
-  document.getElementById('btn-unlock-pins').classList.toggle('hidden', !isLocked);
-  renderPins(st.active_pins, isLocked);
-  // Pin mux is a capability (DeviceProfile.pin_mux), not an adapter name.
-  const hasMux = st.pin_mux !== false;
-  document.getElementById('tabbtn-pins').classList.toggle('hidden', !hasMux);
-  if (!hasMux && !document.getElementById('panel-pins').classList.contains('hidden')
-      && document.getElementById('panel-pins').classList.contains('active')) { switchTab('status'); }
-
-  document.querySelectorAll('#pin-buttons .chip').forEach(btn => {
-    const dp = btn.getAttribute('data-pin');
-    btn.classList.toggle('active', isLocked && dp === st.pin_override);
-  });
-
-  // Monitor badge & list
-  const fc = document.getElementById('val-fcount');
-  fc.textContent = st.total_frames;
-  fc.classList.toggle('visible', st.total_frames > 0);
-
-  const hasLogs = Array.isArray(st.logs) && st.logs.length > 0;
-  document.getElementById('monitor-empty').classList.toggle('hidden', hasLogs);
-  document.getElementById('monitor-toolbar').classList.toggle('hidden', !hasLogs);
-  const tb = document.getElementById('log-body');
-  tb.classList.toggle('hidden', !hasLogs);
-  if (hasLogs) {
-    tb.innerHTML = st.logs.map(l => `<div class="log-item" onclick="this.classList.toggle('expanded')">
-      <div class="log-top">
-        <span><span class="tag ${l.dir}">${l.dir}</span><strong>${l.op}</strong></span>
-        <span style="color:var(--muted)">#${l.id} · ${l.ch}</span>
-      </div>
-      <div class="log-det">${l.detail || 'OK'}</div>
-      ${l.hex ? `<div class="log-hex">${l.hex}</div>` : ''}
-    </div>`).join('');
-  }
-
-  document.getElementById('ftr-clients').textContent = st.clients > 0
-    ? `${st.clients} J2534 client(s) · ${st.total_frames} frames`
-    : 'Waiting for J2534 client';
-}
-async function poll() {
-  try {
-    const r = await fetch('/api/status');
-    updateUi(await r.json());
-  } catch (e) {}
-}
-poll();
-setInterval(poll, 600);
+async function poll(){try{render(await (await fetch('/api/status')).json());}catch(e){}}
+poll(); setInterval(poll, 1000);
 </script>
 </body>
 </html>
@@ -4122,10 +3576,14 @@ fn main() {
         });
     }
 
-    // Background keepalive thread: polls READ_VBATT every 3s when hardware link is idle.
+    // Background keepalive & live voltage refresh thread:
+    // - Sends READ_VBATT after 3s idle to keep the RFCOMM link alive (F-006/F-007).
+    // - Also refreshes READ_VBATT every 2s whenever no recent client READ_VBATT
+    //   has updated `vbatt_mv`, so UI voltage never freezes during active J2534
+    //   sessions or lags up to 6s while idle. Serialized via `ka_state.lock()`.
     let ka_state = state.clone();
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(500));
         let mut st = ka_state.lock().unwrap();
         let is_hw = match st.mode {
             LinkMode::Serial { .. } => true,
@@ -4135,7 +3593,10 @@ fn main() {
             LinkMode::WinRfcomm { .. } => true,
             _ => false,
         };
-        if is_hw && st.last_activity.elapsed() >= Duration::from_secs(3) {
+        if is_hw
+            && (st.last_activity.elapsed() >= Duration::from_secs(3)
+                || st.last_vbatt_at.elapsed() >= Duration::from_secs(2))
+        {
             let _ = st.send_internal_rpc_quiet(DEVICE_CHANNEL, kind::IOCTL, cmd::IOCTL_READ_VBATT, &[]);
         }
     });
@@ -4559,13 +4020,17 @@ mod win32_install {
                 .output();
         }
 
-        // 4. Configure Mercedes DAS / Xentry PassThru (slave.ini & GlobalUserSettings.properties) if installed.
-        // Preserve raw single-byte Latin-1 encoding (umlauts in German comments) and only rewrite if changed.
+        // 4. Migrate ONLY our own earlier "VCI Bridge AP200" device name to
+        // "VCI Bridge" if already configured. Never silently hijack third-party
+        // DAS/Xentry/FORScan configs pointing at another J2534 driver (users
+        // can opt in via VCI Bridge's Clients UI with preview + backup).
         for ini_path in [
             r"C:\ProgramData\Mercedes-Benz\config\DAS\caesar\driver\slave.ini",
             r"C:\ProgramData\Mercedes-Benz\config\Xentry\caesar\driver\slave.ini",
         ] {
             if let Ok(bytes) = std::fs::read(ini_path) {
+                let legacy_pat = format!("DeviceName=\"{LEGACY_DEVICE_NAME}\"");
+                let new_pat = format!("DeviceName=\"{DEVICE_NAME}\"");
                 let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 32);
                 let mut in_partj = false;
                 let mut changed = false;
@@ -4586,12 +4051,9 @@ mod win32_install {
                             .map(|s| s.eq_ignore_ascii_case(b"[PartJ"))
                             .unwrap_or(false);
                     }
-                    if in_partj && trimmed.starts_with(b"DeviceName=") {
-                        let desired = format!("DeviceName=\"{DEVICE_NAME}\"");
-                        if line_no_eol != desired.as_bytes() {
-                            changed = true;
-                        }
-                        out.extend_from_slice(desired.as_bytes());
+                    if in_partj && trimmed == legacy_pat.as_bytes() {
+                        changed = true;
+                        out.extend_from_slice(new_pat.as_bytes());
                         out.extend_from_slice(b"\r\n");
                     } else {
                         out.extend_from_slice(raw_line);
@@ -4601,23 +4063,6 @@ mod win32_install {
                     let _ = std::fs::write(ini_path, &out);
                 }
             }
-        }
-        let xentry_props = r"C:\ProgramData\Mercedes-Benz\config\Xentry\GlobalUserSettings.properties";
-        if let Ok(text) = std::fs::read_to_string(xentry_props) {
-            let mut updated = String::with_capacity(text.len());
-            for line in text.lines() {
-                if line.starts_with("system.asam.gal.longname.nosim=") {
-                    updated.push_str(&format!("system.asam.gal.longname.nosim={DEVICE_NAME}\n"));
-                } else if line.starts_with("system.asam.gal.pt.name=") {
-                    updated.push_str(&format!("system.asam.gal.pt.name={DEVICE_NAME}\n"));
-                } else if line.starts_with("system.asam.gal.pt.vendor=") {
-                    updated.push_str("system.asam.gal.pt.vendor=VCI Bridge (unofficial)\n");
-                } else {
-                    updated.push_str(line);
-                    updated.push('\n');
-                }
-            }
-            let _ = std::fs::write(xentry_props, updated);
         }
 
         // Migrate FORScan's earlier "VCI Bridge AP200" selection to "VCI Bridge".
@@ -4659,7 +4104,7 @@ mod win32_install {
                     "VCI Bridge J2534 driver & tray installed successfully!\n\n\
                      • SAE J2534-1 / J2534-2 Pass-Thru DLL registered as \"VCI Bridge\"\n\
                      • VCI Bridge tray icon is now running in the notification area\n\
-                     • Click the tray icon to select and connect your Bluetooth VCI (AP200, AP2500, or TopScan)",
+                     • Select \"VCI Bridge\" in your diagnostic app (or configure DAS/Xentry from the Clients tab)",
                 );
                 // MB_OK | MB_ICONINFORMATION (0x40) | MB_SETFOREGROUND (0x10000)
                 let _ = MessageBoxW(ptr::null_mut(), msg.as_ptr(), title.as_ptr(), 0x0001_0040);
@@ -5829,5 +5274,19 @@ mod option_schema_tests {
         drop(s2);
         server2.join().unwrap();
         vcibridge::engine::uninstall_backend();
+    }
+
+    #[test]
+    fn latin1_partj_slave_ini_patch_and_extract_preserves_umlauts() {
+        // Real German DAS slave.ini files contain single-byte Latin-1 umlauts (e.g. 0xFC = ü).
+        let orig: Vec<u8> = b"; Pr\xfcfung f\xfcr DAS\r\n[PartJ]\r\nPassThruVersion=\"04.04\"\r\nDeviceName=\"PartD\"\r\n[Other]\r\nFoo=Bar\r\n".to_vec();
+        let decoded: String = orig.iter().map(|&c| c as char).collect();
+        assert_eq!(extract_partj_device_name(&decoded).as_deref(), Some("PartD"));
+
+        let patched = patch_partj_slave_ini_bytes(&orig, "VCI Bridge");
+        assert!(patched.starts_with(b"; Pr\xfcfung f\xfcr DAS\r\n"), "Latin-1 bytes must remain intact");
+        let decoded2: String = patched.iter().map(|&c| c as char).collect();
+        assert_eq!(extract_partj_device_name(&decoded2).as_deref(), Some("VCI Bridge"));
+        assert!(decoded2.contains("[Other]\r\nFoo=Bar"));
     }
 }

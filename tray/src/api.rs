@@ -54,10 +54,18 @@ pub struct Shared {
     pub status: Option<Value>,
     /// The manager answered recently.
     pub reachable: bool,
-    /// Last /api/options (Settings tab).
+    /// Last /api/options (Settings drawer / adapter options).
     pub options: Option<Value>,
+    /// Last /api/clients (Clients tab & Client detail drawer).
+    pub clients: Option<Value>,
+    /// Last /api/clients/<id>/generate-config preview/apply result.
+    pub client_config: Option<Value>,
+    /// Non-error info toast shown in the client drawer (e.g. "Updated", "Restored").
+    pub client_notice: Option<String>,
     /// A long action in flight ("Connecting…"); polls failing meanwhile are expected.
     pub busy: Option<String>,
+    /// Incremented on every new long action or Cancel so stale replies are ignored.
+    pub busy_gen: u64,
     /// Last action error, shown until the next action.
     pub error: Option<String>,
     /// Poll fast (flyout open) or slow (hidden).
@@ -134,14 +142,18 @@ impl Api {
     pub fn post(&self, path: impl Into<String>, busy: Option<&str>) {
         let path = path.into();
         let api = self.clone();
-        {
+        let my_gen = {
             let mut sh = self.lock();
             if sh.busy.is_some() && busy.is_some() {
                 return; // one long action at a time
             }
             sh.error = None;
-            sh.busy = busy.map(str::to_string);
-        }
+            if let Some(msg) = busy {
+                sh.busy_gen = sh.busy_gen.wrapping_add(1);
+                sh.busy = Some(msg.to_string());
+            }
+            sh.busy_gen
+        };
         self.ctx.request_repaint();
         let long = busy.is_some();
         std::thread::spawn(move || {
@@ -149,7 +161,14 @@ impl Api {
             let res = request(&api.addr, "POST", &path, None, timeout);
             {
                 let mut sh = api.lock();
-                sh.busy = None;
+                if long && sh.busy_gen != my_gen {
+                    // User cancelled while this connect was in flight; discard stale reply.
+                    sh.poke = true;
+                    return;
+                }
+                if long {
+                    sh.busy = None;
+                }
                 match res {
                     Ok((_, body)) => match serde_json::from_str::<Value>(&body) {
                         Ok(v) => {
@@ -168,6 +187,24 @@ impl Api {
                 }
                 sh.poke = true;
             }
+            api.ctx.request_repaint();
+        });
+    }
+
+    /// Cancel an in-flight connection/long action immediately in the UI and
+    /// signal the manager's lock-free `/api/cancel-connect` endpoint.
+    pub fn cancel_busy(&self) {
+        let api = self.clone();
+        {
+            let mut sh = self.lock();
+            sh.busy_gen = sh.busy_gen.wrapping_add(1);
+            sh.busy = None;
+            sh.error = None;
+            sh.poke = true;
+        }
+        self.ctx.request_repaint();
+        std::thread::spawn(move || {
+            let _ = request(&api.addr, "POST", "/api/cancel-connect", None, Duration::from_secs(3));
             api.ctx.request_repaint();
         });
     }
@@ -200,6 +237,123 @@ impl Api {
                 Err(e) => api.lock().error = Some(format!("manager: {e}")),
             }
             api.load_options();
+            api.load_clients();
+        });
+    }
+
+    /// GET /api/clients into `shared.clients`.
+    pub fn load_clients(&self) {
+        let api = self.clone();
+        std::thread::spawn(move || {
+            if let Ok((200, body)) = request(&api.addr, "GET", "/api/clients", None, Duration::from_secs(5)) {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    api.lock().clients = Some(v);
+                }
+            }
+            api.ctx.request_repaint();
+        });
+    }
+
+    /// PUT /api/clients/<key> with `{"persona": id | null}`, then reload clients.
+    pub fn set_client_persona(&self, key: String, persona: Option<String>) {
+        let api = self.clone();
+        self.lock().error = None;
+        std::thread::spawn(move || {
+            let path = format!("/api/clients/{}", enc(&key));
+            let body = serde_json::json!({ "persona": persona }).to_string();
+            match request(&api.addr, "PUT", &path, Some(&body), Duration::from_secs(10)) {
+                Ok((_, b)) => {
+                    if let Some(e) = serde_json::from_str::<Value>(&b)
+                        .ok()
+                        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+                    {
+                        api.lock().error = Some(e);
+                    }
+                }
+                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+            }
+            api.load_clients();
+        });
+    }
+
+    /// POST /api/clients/<id>/generate-config (`apply = false` for preview/status,
+    /// `apply = true` to write with `.vcibridge.bak` backup).
+    pub fn generate_client_config(&self, client_id: String, apply: bool) {
+        let api = self.clone();
+        {
+            let mut sh = self.lock();
+            sh.error = None;
+            if apply {
+                sh.client_notice = None;
+            }
+        }
+        std::thread::spawn(move || {
+            let path = format!("/api/clients/{}/generate-config", enc(&client_id));
+            let body = serde_json::json!({ "apply": apply }).to_string();
+            match request(&api.addr, "POST", &path, Some(&body), Duration::from_secs(10)) {
+                Ok((_, b)) => match serde_json::from_str::<Value>(&b) {
+                    Ok(v) => {
+                        let mut sh = api.lock();
+                        if let Some(e) = v.get("error").and_then(Value::as_str) {
+                            sh.error = Some(e.to_string());
+                        } else {
+                            if apply {
+                                let wrote_any = v
+                                    .get("files")
+                                    .and_then(Value::as_array)
+                                    .map(|fs| fs.iter().any(|f| f.get("wrote").and_then(Value::as_bool).unwrap_or(false)))
+                                    .unwrap_or(false);
+                                sh.client_notice = Some(if wrote_any {
+                                    "Config updated (backup saved as .vcibridge.bak).".into()
+                                } else {
+                                    "No existing config file found to patch — see preview below.".into()
+                                });
+                            }
+                            sh.client_config = Some(v);
+                        }
+                    }
+                    Err(_) => api.lock().error = Some("unexpected config reply".into()),
+                },
+                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+            }
+            api.ctx.request_repaint();
+        });
+    }
+
+    /// POST /api/clients/<id>/restore-config to revert from `.vcibridge.bak`.
+    pub fn restore_client_config(&self, client_id: String) {
+        let api = self.clone();
+        {
+            let mut sh = self.lock();
+            sh.error = None;
+            sh.client_notice = None;
+        }
+        std::thread::spawn(move || {
+            let path = format!("/api/clients/{}/restore-config", enc(&client_id));
+            match request(&api.addr, "POST", &path, Some("{}"), Duration::from_secs(10)) {
+                Ok((_, b)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                        let mut sh = api.lock();
+                        if let Some(e) = v.get("error").and_then(Value::as_str) {
+                            sh.error = Some(e.to_string());
+                        } else {
+                            sh.client_notice = Some("Restored backup (.vcibridge.bak).".into());
+                        }
+                    }
+                }
+                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+            }
+            api.generate_client_config(client_id, false);
+        });
+    }
+
+    /// POST /api/profiles/reload to pick up local `profiles/*.json` overlays.
+    pub fn reload_profiles(&self) {
+        let api = self.clone();
+        self.lock().error = None;
+        std::thread::spawn(move || {
+            let _ = request(&api.addr, "POST", "/api/profiles/reload", Some("{}"), Duration::from_secs(10));
+            api.load_clients();
         });
     }
 

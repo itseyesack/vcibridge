@@ -54,7 +54,7 @@ object Link {
     private const val KEY_LAST_ADDR = "last_address"
     private const val KEY_LAST_NAME = "last_name"
     private const val KEY_LAST_PROFILE = "last_profile"
-    private const val VBATT_POLL_MS = 5_000L
+    private const val VBATT_POLL_MS = 2_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
@@ -224,8 +224,16 @@ object Link {
             while (isActive) {
                 delay(1_000)
                 refreshSession()
-                // Battery: not during a test run or a session (no extra traffic).
-                if (++tick % (VBATT_POLL_MS / 1_000) != 0L || _suite.value.running || _session.value != null) continue
+                if (_session.value != null) {
+                    // During an active client session, pick up any fresh VBATT
+                    // observed by the engine lock-free without adding BT traffic.
+                    val cached = VciCore.cachedVbattMv()
+                    if (cached > 0) {
+                        _ui.update { if (it.phase == Phase.Connected) it.copy(vbattMv = cached) else it }
+                    }
+                    continue
+                }
+                if (++tick % (VBATT_POLL_MS / 1_000) != 0L || _suite.value.running) continue
                 val v = VciCore.readVbattMv()
                 _ui.update { if (it.phase == Phase.Connected) it.copy(vbattMv = v.takeIf { v >= 0 }) else it }
             }

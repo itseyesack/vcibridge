@@ -204,7 +204,7 @@ private fun ClientProfilesSection() {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionTitle("Client apps & personas")
+        SectionTitle("Client apps & profiles")
         Card(
             Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Palette.Surface, contentColor = Palette.Text),
@@ -218,7 +218,7 @@ private fun ClientProfilesSection() {
                     Text("Auto-match known software", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         if (autoMatch) {
-                            "Known apps use their recommended persona; others get Standard J2534-2."
+                            "Known apps use their recommended profile; others get Standard J2534-2."
                         } else {
                             "Off: every app receives strict Standard J2534-2 unless manually set."
                         },
@@ -238,7 +238,7 @@ private fun ClientProfilesSection() {
         }
         if (grantedApps.isEmpty()) {
             Text(
-                "No client apps authorized yet. Approved apps appear here to choose a persona.",
+                "No client apps authorized yet. Approved apps appear here to choose an app profile.",
                 color = Palette.Muted,
                 style = MaterialTheme.typography.bodySmall,
             )

@@ -582,7 +582,7 @@ impl ProfileCatalog {
                     setup_kind: SetupConfigKind::ManualSteps,
                     setup_steps: vec![
                         "Note: AP200/AP2500/TopScan do not have OpenPort's 2.5mm aux flash-voltage output; SetProgrammingVoltage returns ERR_NOT_SUPPORTED.".into(),
-                        "Select VCI Bridge (or OpenPort 2.0 persona) in EcuFlash's J2534 interface settings.".into(),
+                        "Select VCI Bridge (or the OpenPort 2.0 app profile) in EcuFlash's J2534 interface settings.".into(),
                     ],
                 },
                 ClientRule {
@@ -609,7 +609,7 @@ impl ProfileCatalog {
                     setup_kind: SetupConfigKind::ManualSteps,
                     setup_steps: vec![
                         "Approve the VCI Bridge pass-thru consent prompt when OpenTopScan connects.".into(),
-                        "The opentopscan-vendor persona enables TopScan 3rd K-line pin passthrough and Topdon vendor ioctl compatibility.".into(),
+                        "The opentopscan-vendor app profile enables TopScan 3rd K-line pin passthrough and Topdon vendor ioctl compatibility.".into(),
                     ],
                 },
             ],
@@ -963,7 +963,7 @@ pub fn das_partj() -> PersonaProfile {
         id: "das-partj".into(),
         version: "1.0.0".into(),
         label: "Mercedes DAS / Xentry (PartJ)".into(),
-        description: "Compatibility persona for DAS/Xentry: returns ERR_BUFFER_EMPTY on empty ReadMsgs, accepts Autel 0xFFFF_P1P2 pin mask, forces ISO15765 flow-control padding.".into(),
+        description: "Compatibility profile for DAS/Xentry: returns ERR_BUFFER_EMPTY on empty ReadMsgs, accepts Autel 0xFFFF_P1P2 pin mask, forces ISO15765 flow-control padding.".into(),
         empty_read_status: EmptyReadStatus::AlwaysBufferEmpty,
         j1962_pins_mode: J1962PinsMode::AcceptAutelClearMask,
         force_iso15765_fc_pad: true,

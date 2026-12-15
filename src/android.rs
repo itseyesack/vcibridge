@@ -159,6 +159,15 @@ pub extern "system" fn Java_org_vcibridge_android_VciCore_readVbattMv(
     })
 }
 
+/// Latest cached battery voltage in mV (lock-free, 0 if none observed yet).
+#[no_mangle]
+pub extern "system" fn Java_org_vcibridge_android_VciCore_cachedVbattMv(
+    _: JNIEnv,
+    _: JClass,
+) -> jint {
+    engine::cached_vbatt_mv() as jint
+}
+
 /// The driver's last error text (`PassThruGetLastError`).
 #[no_mangle]
 pub extern "system" fn Java_org_vcibridge_android_VciCore_lastError(

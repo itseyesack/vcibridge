@@ -55,6 +55,7 @@ pub fn apply(ctx: &egui::Context) {
             (TextStyle::Monospace, FontId::new(11.5, Monospace)),
         ]
         .into();
+        s.interaction.selectable_labels = false;
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 4.0);
         s.spacing.interact_size.y = 26.0;
@@ -194,6 +195,7 @@ fn paint_button(
 }
 
 /// Compact navigation back button with a vector left chevron.
+#[allow(dead_code)]
 pub fn back_button(ui: &mut Ui, text: &str) -> Response {
     let font = FontId::proportional(12.0);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT);
@@ -277,25 +279,48 @@ impl RowPos {
     }
 }
 
-/// Full-width clickable row inside a `group_card`. Nested buttons inside `add`
-/// still receive their own clicks while the rest of the row navigates.
-pub fn group_click_row(ui: &mut Ui, pos: RowPos, add: impl FnOnce(&mut Ui)) -> Response {
+/// Full-width clickable row inside a `group_card`, with an optional 3 px left
+/// status accent stripe (used for Active / Needs-setup items).
+pub fn group_click_row_accent(
+    ui: &mut Ui,
+    pos: RowPos,
+    accent: Option<Color32>,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
     ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
         let hovered = ui.response().hovered();
         let bg_slot = ui.painter().add(egui::Shape::Noop);
+        let accent_slot = ui.painter().add(egui::Shape::Noop);
         let frame_resp = egui::Frame::new()
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 lock_width(ui);
                 add(ui);
             });
+        let r = frame_resp.response.rect;
         if hovered {
-            let r = frame_resp.response.rect;
-            ui.painter().set(bg_slot, egui::Shape::rect_filled(r, pos.radius(), HOVER.gamma_multiply(0.75)));
+            ui.painter()
+                .set(bg_slot, egui::Shape::rect_filled(r, pos.radius(), HOVER.gamma_multiply(0.75)));
+        } else if let Some(ac) = accent {
+            ui.painter()
+                .set(bg_slot, egui::Shape::rect_filled(r, pos.radius(), ac.gamma_multiply(0.06)));
+        }
+        if let Some(ac) = accent {
+            let bar = Rect::from_min_max(
+                Pos2::new(r.left() + 1.0, r.top() + 5.0),
+                Pos2::new(r.left() + 3.5, r.bottom() - 5.0),
+            );
+            ui.painter().set(accent_slot, egui::Shape::rect_filled(bar, 1.5, ac));
         }
     })
     .response
     .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Full-width clickable row inside a `group_card`. Nested buttons inside `add`
+/// still receive their own clicks while the rest of the row navigates.
+pub fn group_click_row(ui: &mut Ui, pos: RowPos, add: impl FnOnce(&mut Ui)) -> Response {
+    group_click_row_accent(ui, pos, None, add)
 }
 
 /// Full-bleed 1 px divider between bands of a `group_card`.
@@ -388,6 +413,7 @@ pub fn dot(ui: &mut Ui, color: Color32, r: f32) {
 }
 
 /// Status indicator with a soft halo ring when active/live.
+#[allow(dead_code)]
 pub fn status_dot(ui: &mut Ui, color: Color32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let p = ui.painter();
@@ -409,7 +435,8 @@ pub fn chevron_right(ui: &mut Ui) {
 
 // ---------------------------------------------------------------- segmented tabs & toggle
 
-/// Segmented control (top tab bar) with pixel-exact column widths.
+/// Segmented control (top tab bar) with pixel-exact column widths and a
+/// smoothly gliding active pill indicator.
 pub fn segmented(ui: &mut Ui, items: &[(String, bool)]) -> Option<usize> {
     let mut clicked = None;
     let total_w = ui.available_width().max(1.0);
@@ -420,8 +447,23 @@ pub fn segmented(ui: &mut Ui, items: &[(String, bool)]) -> Option<usize> {
     let n = items.len().max(1);
     let gap = 3.0;
     let usable = (inner.width() - gap * (n.saturating_sub(1) as f32)).max(1.0);
+    let cell_w = usable / (n as f32);
 
-    for (i, (label, selected)) in items.iter().enumerate() {
+    // Animate active pill position across segments.
+    let active_idx = items.iter().position(|(_, sel)| *sel).unwrap_or(0);
+    let anim_idx = ui
+        .ctx()
+        .animate_value_with_time(Id::unique("seg_active_pos"), active_idx as f32, 0.15);
+    let pill_x = inner.left() + anim_idx * (cell_w + gap);
+    let pill_rect = Rect::from_min_max(
+        Pos2::new(pill_x.round(), inner.top()),
+        Pos2::new((pill_x + cell_w).round().min(inner.right()), inner.bottom()),
+    );
+
+    // Reserve hover rects first, then paint the animated pill, then labels.
+    let mut rects = Vec::with_capacity(n);
+    let mut hovered = Vec::with_capacity(n);
+    for (i, _) in items.iter().enumerate() {
         let x0 = inner.left() + (usable * (i as f32) / (n as f32)).round() + gap * (i as f32);
         let x1 = if i + 1 == n {
             inner.right()
@@ -431,20 +473,25 @@ pub fn segmented(ui: &mut Ui, items: &[(String, bool)]) -> Option<usize> {
         let rect = Rect::from_min_max(Pos2::new(x0, inner.top()), Pos2::new(x1.max(x0 + 1.0), inner.bottom()));
         let resp = ui.interact(rect, Id::unique(("seg", i)), Sense::click());
         let hov = resp.hovered();
-        let p = ui.painter();
-        if *selected {
-            p.rect(rect, 6.0, SURFACE2, Stroke::new(1.0, BORDER_STRONG), StrokeKind::Inside);
-        } else if hov {
-            p.rect_filled(rect, 6.0, HOVER.gamma_multiply(0.55));
+        if !items[i].1 && hov {
+            ui.painter().rect_filled(rect, 6.0, HOVER.gamma_multiply(0.55));
         }
-        let col = if *selected || hov { TEXT } else { MUTED };
-        let font = FontId::proportional(12.0);
-        let galley = p.layout_no_wrap(label.clone(), font, col);
-        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
-        p.galley(pos, galley, col);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             clicked = Some(i);
         }
+        rects.push(rect);
+        hovered.push(hov);
+    }
+
+    let p = ui.painter();
+    p.rect(pill_rect, 6.0, SURFACE2, Stroke::new(1.0, BORDER_STRONG), StrokeKind::Inside);
+
+    for (i, (label, selected)) in items.iter().enumerate() {
+        let col = if *selected || hovered[i] { TEXT } else { MUTED };
+        let font = FontId::proportional(12.0);
+        let galley = p.layout_no_wrap(label.clone(), font, col);
+        let pos = Align2::CENTER_CENTER.anchor_size(rects[i].center(), galley.size()).min;
+        p.galley(pos, galley, col);
     }
     clicked
 }
@@ -548,6 +595,7 @@ pub fn option_combo_row(
 }
 
 /// Compact key/value row with monospace right-aligned value (About card).
+#[allow(dead_code)]
 pub fn kv_row(ui: &mut Ui, key: &str, val: impl AsRef<str>) {
     let avail = lock_width(ui);
     ui.horizontal(|ui| {
@@ -576,6 +624,7 @@ impl<'a> StatCell<'a> {
         Self { key, key_color: MUTED, value: value.into(), value_color, clickable: false, tip: None }
     }
 
+    #[allow(dead_code)]
     pub fn key_color(mut self, c: Color32) -> Self {
         self.key_color = c;
         self
@@ -587,6 +636,7 @@ impl<'a> StatCell<'a> {
         self
     }
 
+    #[allow(dead_code)]
     pub fn tip(mut self, tip: impl Into<String>) -> Self {
         self.tip = Some(tip.into());
         self
@@ -694,13 +744,18 @@ fn layout_truncated_flag(ui: &Ui, text: &str, font: FontId, color: Color32, max_
 pub fn protocol_style(p: &str) -> (String, Color32, &'static str) {
     let base = p.split(' ').next().unwrap_or(p);
     match base {
-        "ISO15765" => ("ISO-TP".into(), BLUE_TEXT, "CAN · ISO 15765 transport (UDS, KWP on CAN)"),
-        "CAN" => ("CAN".into(), BLUE_TEXT, "CAN · raw frames"),
-        b if b.starts_with("SW_CAN") || b.starts_with("FT_CAN") => (b.replace('_', " "), TEAL, "Single-wire / fault-tolerant CAN"),
-        "ISO9141" => ("ISO 9141".into(), AMBER, "K-line · ISO 9141"),
-        "ISO14230" => ("KWP2000".into(), AMBER, "K-line · ISO 14230 (KWP2000)"),
-        "J1850VPW" => ("J1850 VPW".into(), PURPLE, "SAE J1850 VPW"),
-        "J1850PWM" => ("J1850 PWM".into(), PURPLE, "SAE J1850 PWM"),
+        "ISO15765" | "ISO15765_PS" => ("ISO-TP".into(), BLUE_TEXT, "CAN · ISO 15765 transport (UDS, KWP on CAN)"),
+        "CAN" | "CAN_PS" => ("CAN".into(), BLUE_TEXT, "CAN · raw frames"),
+        "FD_CAN_PS" => ("CAN-FD".into(), BLUE_TEXT, "CAN-FD · raw frames"),
+        "FD_ISO15765_PS" => ("ISO-TP FD".into(), BLUE_TEXT, "CAN-FD · ISO 15765 transport"),
+        "SW_CAN_PS" => ("SW CAN".into(), TEAL, "Single-wire CAN"),
+        "SW_ISO15765_PS" => ("SW ISO-TP".into(), TEAL, "Single-wire CAN · ISO-TP"),
+        "FT_CAN_PS" => ("FT CAN".into(), TEAL, "Fault-tolerant CAN"),
+        "FT_ISO15765_PS" => ("FT ISO-TP".into(), TEAL, "Fault-tolerant CAN · ISO-TP"),
+        "ISO9141" | "ISO9141_PS" => ("ISO 9141".into(), AMBER, "K-line · ISO 9141"),
+        "ISO14230" | "ISO14230_PS" => ("KWP2000".into(), AMBER, "K-line · ISO 14230 (KWP2000)"),
+        "J1850VPW" | "J1850VPW_PS" => ("J1850 VPW".into(), PURPLE, "SAE J1850 VPW"),
+        "J1850PWM" | "J1850PWM_PS" => ("J1850 PWM".into(), PURPLE, "SAE J1850 PWM"),
         other => (other.to_string(), TEAL, "Other protocol"),
     }
 }
@@ -743,4 +798,251 @@ pub fn protocol_legend(ui: &mut Ui, protos: &[String]) {
         dot(ui, *c, 3.0);
     }
 }
+
+// ---------------------------------------------------------------- overflow & drawers
+
+/// Compact square `⋯` overflow menu button matching `segmented` height (32 px).
+pub fn overflow_button(ui: &mut Ui, open: bool, badge_color: Option<Color32>) -> Response {
+    let size = Vec2::new(32.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hov = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+    let fill = if open || down {
+        ACTIVE_BG
+    } else if hov {
+        HOVER
+    } else {
+        INSET
+    };
+    let stroke = Stroke::new(1.0, if open || hov { BORDER_STRONG } else { BORDER });
+    let p = ui.painter();
+    p.rect(rect, 8.0, fill, stroke, StrokeKind::Inside);
+    let dot_col = if open || hov { TEXT } else { MUTED };
+    let cy = rect.center().y;
+    for dx in [-5.0, 0.0, 5.0] {
+        p.circle_filled(Pos2::new(rect.center().x + dx, cy), 1.5, dot_col);
+    }
+    if let Some(bc) = badge_color {
+        p.circle_filled(Pos2::new(rect.right() - 5.5, rect.top() + 5.5), 2.5, bc);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Compact `×` close icon button for slide-over drawer headers.
+pub fn close_button(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    if hov {
+        p.rect(rect, 6.0, HOVER, Stroke::new(1.0, BORDER_STRONG), StrokeKind::Inside);
+    }
+    let col = if hov { TEXT } else { MUTED };
+    let c = rect.center();
+    let s = Stroke::new(1.6, col);
+    p.line_segment([Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)], s);
+    p.line_segment([Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)], s);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Cubic ease-out curve for crisp UI slide/fade animations.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - c).powi(3)
+}
+
+/// Clean inline drill-in page header: compact square `‹` icon button directly
+/// to the left of the page title and optional subtitle (saves vertical space
+/// and anchors navigation cleanly to the heading). Returns `true` on Back click.
+pub fn page_header(ui: &mut Ui, back_label: &str, title: &str, subtitle: Option<&str>) -> bool {
+    let avail = lock_width(ui);
+    let mut go_back = false;
+    let btn_sz = 28.0;
+    let gap = 10.0;
+    let h = if subtitle.is_some() { 34.0 } else { 28.0 };
+    let text_w = (avail - btn_sz - gap).max(80.0);
+
+    ui.allocate_ui_with_layout(Vec2::new(avail, h), egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(btn_sz), Sense::click());
+        let hov = resp.hovered();
+        let down = resp.is_pointer_button_down_on();
+        let bg = if down {
+            ACTIVE_BG
+        } else if hov {
+            HOVER
+        } else {
+            SURFACE
+        };
+        let bdr = if hov || down { BORDER_STRONG } else { BORDER };
+        let p = ui.painter();
+        p.rect(rect, 7.0, bg, Stroke::new(1.0, bdr), StrokeKind::Inside);
+        let col = if hov || down { TEXT } else { MUTED };
+        let c = rect.center();
+        let s = Stroke::new(1.7, col);
+        p.line_segment([Pos2::new(c.x + 2.0, c.y - 4.5), Pos2::new(c.x - 2.5, c.y)], s);
+        p.line_segment([Pos2::new(c.x - 2.5, c.y), Pos2::new(c.x + 2.0, c.y + 4.5)], s);
+        if resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("Back to {back_label}"))
+            .clicked()
+        {
+            go_back = true;
+        }
+
+        ui.allocate_ui_with_layout(Vec2::new(text_w, h), egui::Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(text_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(RichText::new(title).size(14.5).strong().color(TEXT)).truncate());
+            if let Some(sub) = subtitle {
+                ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(MUTED)).truncate());
+            }
+        });
+    });
+    ui.add_space(6.0);
+    go_back
+}
+
+/// Compact centered floating popover card over a dimmed scrim (used for
+/// lightweight utility pickers like Serial Port or Bench Simulator).
+/// Returns `true` if dismissed (scrim click, `×`, or Esc).
+pub fn modal_popover(
+    ctx: &egui::Context,
+    id_salt: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    progress: f32,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    let full = ctx.content_rect();
+    let ease = ease_out_cubic(progress);
+    let pop_w = (full.width() - 28.0).max(260.0);
+    let y_off = (-10.0 * (1.0 - ease)).round();
+
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    egui::Area::new(Id::unique(("pop_scrim", id_salt)))
+        .order(egui::Order::Middle)
+        .fixed_pos(full.min)
+        .show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(full.size(), Sense::click());
+            let alpha = (140.0 * ease).round().clamp(0.0, 255.0) as u8;
+            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(alpha));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    egui::Area::new(Id::unique(("pop_card", id_salt)))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, y_off))
+        .show(ctx, |ui| {
+            ui.set_min_width(pop_w);
+            ui.set_max_width(pop_w);
+            egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(11))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_black_alpha(165),
+                })
+                .inner_margin(Margin::ZERO)
+                .show(ui, |ui| {
+                    ui.set_min_width(pop_w);
+                    ui.set_max_width(pop_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    egui::Frame::new()
+                        .fill(CHROME)
+                        .corner_radius(CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 })
+                        .inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 9 })
+                        .show(ui, |ui| {
+                            lock_width(ui);
+                            let h = if subtitle.is_some() { 32.0 } else { 24.0 };
+                            split_row(
+                                ui,
+                                h,
+                                28.0,
+                                |ui, left_w| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(left_w, h),
+                                        egui::Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_max_width(left_w);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title).size(13.5).strong().color(TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if let Some(sub) = subtitle {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(sub).size(10.5).color(MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        },
+                                    );
+                                },
+                                |ui| {
+                                    if close_button(ui).clicked() {
+                                        close = true;
+                                    }
+                                },
+                            );
+                        });
+                    group_divider(ui);
+
+                    egui::Frame::new()
+                        .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 14 })
+                        .show(ui, |ui| {
+                            lock_width(ui);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            body(ui);
+                        });
+                });
+        });
+
+    close
+}
+
+/// Clickable menu row inside a floating overflow popover.
+pub fn popover_row(
+    ui: &mut Ui,
+    label: &str,
+    right_hint: Option<(&str, Color32)>,
+    enabled: bool,
+) -> Response {
+    let w = lock_width(ui);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), sense);
+    let hov = enabled && resp.hovered();
+    let p = ui.painter();
+    if hov {
+        p.rect_filled(rect, 6.0, HOVER);
+    }
+    let fg = if enabled { TEXT } else { DIM };
+    let lg = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg);
+    p.galley(Pos2::new(rect.left() + 9.0, rect.center().y - lg.size().y * 0.5), lg, fg);
+    if let Some((hint, hcol)) = right_hint {
+        let hg = p.layout_no_wrap(hint.to_string(), FontId::proportional(10.5), hcol);
+        p.galley(
+            Pos2::new(rect.right() - 9.0 - hg.size().x, rect.center().y - hg.size().y * 0.5),
+            hg,
+            hcol,
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 

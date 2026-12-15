@@ -40,6 +40,9 @@ object VciCore {
     /** Battery voltage in mV, or a negative J2534 status. */
     @JvmStatic external fun readVbattMv(): Int
 
+    /** Latest cached battery voltage in mV (0 if none), lock-free during active sessions. */
+    @JvmStatic external fun cachedVbattMv(): Int
+
     @JvmStatic external fun lastError(): String
 
     /** The shared vehicle suite (src/suite.rs). Blocks about 30 s. */
