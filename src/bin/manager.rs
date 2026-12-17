@@ -583,7 +583,9 @@ impl ManagerState {
         let profile = profile_for(a.kind);
         let prev_profile = std::mem::replace(&mut self.profile, profile);
         let prev_kind = std::mem::replace(&mut self.active_kind, a.kind);
-        self.firmware_version = profile.fw_version_hint.to_string();
+        let prev_fw = std::mem::replace(&mut self.firmware_version, profile.fw_version_hint.to_string());
+        let prev_mac = self.bt_mac.clone();
+        let prev_port = self.port_path.clone();
         let res = (|| {
             // macOS: native RFCOMM for every adapter (shared path; the
             // /dev/cu ttys are phantom or unreliable, FINDINGS F-035/F-042).
@@ -606,6 +608,9 @@ impl ManagerState {
         if res.is_err() {
             self.profile = prev_profile;
             self.active_kind = prev_kind;
+            self.firmware_version = prev_fw;
+            self.bt_mac = prev_mac;
+            self.port_path = prev_port;
         }
         res
     }
@@ -1189,15 +1194,20 @@ impl ManagerState {
         // automatically establish the Bluetooth RFCOMM link. Non-Open frames (such
         // as background READ_MSGS polls from channels orphaned by a disconnect)
         // fail immediately without triggering reconnect storms or fake TX logs.
+        let mut auto_connect_err = None;
         if from_client
             && matches!(self.mode, LinkMode::Disconnected)
             && req.kind_or_status == kind::J2534
             && req.opcode == cmd::OPEN
         {
-            let _ = self.connect_serial(false);
+            if let Err(e) = self.connect_serial(false) {
+                auto_connect_err = Some(e);
+            }
         }
         if matches!(self.mode, LinkMode::Disconnected) {
-            return Err("VCI is disconnected in Connection Manager".into());
+            return Err(auto_connect_err.unwrap_or_else(|| {
+                "VCI is disconnected in Connection Manager".into()
+            }));
         }
 
         self.total_frames += 1;
@@ -1205,9 +1215,18 @@ impl ManagerState {
 
         let mut effective_req = req.clone();
         let mut post_connect_override_pins: Option<u32> = None;
+        let mut prev_connect_state: Option<(Option<u32>, u32, u32, u32, Option<u32>, u32)> = None;
 
         // Track channel & pin state, and apply pin_override if configured.
         if req.kind_or_status == kind::J2534 && req.opcode == cmd::CONNECT && req.payload.len() >= 12 {
+            prev_connect_state = Some((
+                self.active_channel,
+                self.active_protocol,
+                self.active_flags,
+                self.active_baud,
+                self.active_channel_pinned,
+                self.active_pins,
+            ));
             let mut proto = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
             let flags = u32::from_le_bytes(req.payload[4..8].try_into().unwrap());
             let baud = u32::from_le_bytes(req.payload[8..12].try_into().unwrap());
@@ -1420,16 +1439,32 @@ impl ManagerState {
             })(),
         };
 
+        let restore_connect = |st: &mut Self, prev: Option<(Option<u32>, u32, u32, u32, Option<u32>, u32)>| {
+            if let Some((ch, proto, flags, baud, pinned, pins)) = prev {
+                st.active_channel = ch;
+                st.active_protocol = proto;
+                st.active_flags = flags;
+                st.active_baud = baud;
+                st.active_channel_pinned = pinned;
+                st.active_pins = pins;
+            }
+        };
+
         let reply = match outcome {
             Ok(f) => {
                 self.consecutive_hw_timeouts = 0;
+                if f.kind_or_status != 0 {
+                    restore_connect(self, prev_connect_state);
+                }
                 f
             }
             Err(HwErr::Lost(reason)) => {
+                restore_connect(self, prev_connect_state);
                 self.drop_lost_link(&reason);
                 return Err(reason);
             }
             Err(HwErr::Timeout(msg)) => {
+                restore_connect(self, prev_connect_state);
                 let is_keepalive = !from_client
                     && effective_req.kind_or_status == kind::IOCTL
                     && effective_req.opcode == cmd::IOCTL_READ_VBATT;
@@ -1912,7 +1947,11 @@ fn handle_session_client(stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
             st.active_client_label = label;
             st.active_client_persona = persona.id.clone();
             if matches!(st.mode, LinkMode::Disconnected) {
-                let _ = st.connect_serial(false);
+                if let Err(e) = st.connect_serial(false) {
+                    if st.status_banner.is_empty() {
+                        st.status_banner = e;
+                    }
+                }
             }
             (persona, !matches!(st.mode, LinkMode::Disconnected))
         };
@@ -2376,9 +2415,14 @@ fn build_status_json(st: &ManagerState) -> String {
     }
     adapters_json.push(']');
 
+    #[cfg(target_os = "macos")]
+    let needs_restart = rfcomm::bluetoothd_restarted();
+    #[cfg(not(target_os = "macos"))]
+    let needs_restart = false;
+
     format!(
         "{{\"mode\":\"{}\",\"port\":\"{}\",\"ports\":{},\"ap200_present\":{},\"bt_mac\":\"{}\",\"fw\":\"{}\",\"serial\":\"{}\",\
-         \"status_banner\":\"{}\",\"vbatt_mv\":{},\"active_channel\":{},\"active_proto\":\"{}\",\"active_baud\":{},\
+         \"status_banner\":\"{}\",\"needs_restart\":{},\"vbatt_mv\":{},\"active_channel\":{},\"active_proto\":\"{}\",\"active_baud\":{},\
          \"active_pins\":\"0x{:04X}\",\"active_pins_desc\":\"{}\",\"pin_override\":{},\
          \"clients\":{},\"active_client_label\":\"{}\",\"active_client_persona\":\"{}\",\"total_frames\":{},\"active_kind\":\"{}\",\"active_label\":\"{}\",\"pin_mux\":{},\"last_adapter\":\"{}\",\"adapters\":{},\"logs\":{}}}",
         st.mode_name(),
@@ -2389,6 +2433,7 @@ fn build_status_json(st: &ManagerState) -> String {
         json_escape(&st.firmware_version),
         json_escape(&st.serial_number),
         json_escape(&st.status_banner),
+        needs_restart,
         st.vbatt_mv,
         active_ch,
         proto_name(st.active_protocol),
@@ -3065,8 +3110,13 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<ManagerState>>) {
         ("POST", p) if p.starts_with("/api/connect-serial") => {
             let pair = p.contains("pair=1");
             let mut st = state.lock().unwrap();
-            let _ = st.connect_serial(pair);
-            ("200 OK", "application/json", build_status_json(&st))
+            let res = st.connect_serial(pair);
+            let mut body = build_status_json(&st);
+            if let Err(e) = res {
+                body = body.trim_end_matches('}').to_string();
+                body.push_str(&format!(",\"error\":\"{}\"}}", json_escape(&e)));
+            }
+            ("200 OK", "application/json", body)
         }
         ("POST", "/api/scan") => {
             // Run active Bluetooth inquiry outside the state mutex on Windows
@@ -3436,6 +3486,8 @@ fn launch_native_tray(http_addr: &str, show: bool) -> bool {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    vcibridge::backend::j2534_rpc::rfcomm::init_bluetoothd_baseline();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("config") {
         std::process::exit(config_cli::run(&args[1..]));

@@ -416,10 +416,98 @@ pub fn notices(
         ui.add_space(8.0);
     }
     if let Some(err) = error {
+        let (has_retry, needs_restart, show_details) = {
+            let sh = api.lock();
+            let restart = sh
+                .status
+                .as_ref()
+                .is_some_and(|st| b(st, "needs_restart"))
+                || err.contains("bluetoothd");
+            (sh.last_post.is_some(), restart, sh.error_details)
+        };
+        let (title, summary) = friendly_error(err, needs_restart);
         theme::callout(ui, RED, |ui| {
-            ui.add(egui::Label::new(RichText::new(err).size(11.5).color(RED)).wrap());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let w = theme::lock_width(ui);
+            ui.allocate_ui_with_layout(Vec2::new(w, 22.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                theme::dot(ui, RED, 3.5);
+                ui.label(RichText::new(title).size(12.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if theme::trash_button(ui).clicked() {
+                        api.dismiss_error();
+                    }
+                    if theme::info_button(ui, show_details).clicked() {
+                        api.toggle_error_details();
+                    }
+                });
+            });
+            ui.add(egui::Label::new(RichText::new(summary).size(11.5).color(MUTED)).wrap());
+            if show_details {
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        theme::lock_width(ui);
+                        ui.add(egui::Label::new(RichText::new(err).size(10.5).color(DIM)).wrap());
+                    });
+            }
+            if needs_restart || (has_retry && busy.is_none()) {
+                ui.allocate_ui_with_layout(Vec2::new(w, 26.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                    if needs_restart {
+                        if theme::inline(ui, "Restart Manager", Kind::Primary, !starting).clicked() {
+                            api.restart_manager();
+                        }
+                    } else if theme::inline(ui, "Retry", Kind::Primary, true).clicked() {
+                        api.retry_last();
+                    }
+                });
+            }
         });
         ui.add_space(8.0);
+    }
+}
+
+fn friendly_error(raw: &str, needs_restart: bool) -> (&'static str, &'static str) {
+    if needs_restart || raw.contains("bluetoothd") {
+        (
+            "Bluetooth service restarted",
+            "macOS Bluetooth restarted in the background. Restart the manager to reconnect.",
+        )
+    } else if raw.contains("SDP/baseband connect failed") {
+        (
+            "Adapter unreachable",
+            "Make sure it's powered on, in range, and not connected to another app.",
+        )
+    } else if raw.contains("no matching paired Bluetooth device") || raw.contains("not paired") {
+        (
+            "Adapter not paired",
+            "Pair the adapter in System Settings → Bluetooth, then try again.",
+        )
+    } else if raw.contains("RFCOMM channel open failed") {
+        (
+            "Bluetooth channel busy",
+            "Close any other diagnostic app using the adapter and retry.",
+        )
+    } else if raw.contains("bootloader") {
+        (
+            "Adapter in bootloader mode",
+            "Firmware recovery is required before this adapter can connect.",
+        )
+    } else if raw.contains("did not answer ReadVersion") {
+        (
+            "Adapter didn't respond",
+            "Unplug and replug the adapter, then try again.",
+        )
+    } else if raw.contains("Connection cancelled") {
+        ("Connection cancelled", "No changes were made.")
+    } else if raw.contains("manager:") || raw.contains("Connection refused") || raw.contains("timed out") {
+        ("Manager unavailable", "Could not reach the background service.")
+    } else {
+        ("Something went wrong", "Inspect the technical details or try again.")
     }
 }
 
@@ -484,10 +572,20 @@ pub fn status_tab(
         });
 
         let banner = s(st, "status_banner");
-        if !banner.is_empty() {
+        let dup_top_error = api.lock().error.as_deref() == Some(banner);
+        if !banner.is_empty() && !dup_top_error {
             ui.add_space(8.0);
             theme::callout(ui, AMBER, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 ui.add(egui::Label::new(RichText::new(banner).size(11.5).color(AMBER)).wrap());
+                if b(st, "needs_restart") {
+                    let w = ui.available_width().max(1.0);
+                    ui.allocate_ui_with_layout(Vec2::new(w, 26.0), egui::Layout::right_to_left(Align::Center), |ui| {
+                        if theme::inline(ui, "Restart Manager", Kind::Primary, !busy).clicked() {
+                            api.restart_manager();
+                        }
+                    });
+                }
             });
         }
 

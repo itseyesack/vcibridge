@@ -853,12 +853,19 @@ impl LiveLink {
         let rx: Arc<Mutex<VecDeque<Frame>>> = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rxq) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let rx2 = rx.clone();
         let stop2 = stop.clone();
         let reader = thread::spawn(move || {
             let mut port = match serial2::SerialPort::open(&path, 115200) {
-                Ok(p) => p,
-                Err(_) => return,
+                Ok(p) => {
+                    let _ = ready_tx.send(Ok(()));
+                    p
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("open {}: {e}", path.display())));
+                    return;
+                }
             };
             let _ = port.set_read_timeout(Duration::from_millis(2));
             let _ = port.set_write_timeout(Duration::from_millis(500));
@@ -868,9 +875,19 @@ impl LiveLink {
                 if stop2.load(Ordering::SeqCst) {
                     break;
                 }
+                let mut write_failed = false;
                 while let Ok(frame) = rxq.try_recv() {
-                    let _ = port.write_all(&frame);
-                    let _ = port.flush();
+                    if let Err(e) = port.write_all(&frame).and_then(|()| port.flush()) {
+                        crate::trace::log(format_args!(
+                            "[serial] write failed on {}: {e}",
+                            path.display()
+                        ));
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
+                    break;
                 }
                 match port.read(&mut chunk) {
                     Ok(0) => thread::sleep(Duration::from_millis(5)),
@@ -896,6 +913,18 @@ impl LiveLink {
                 }
             }
         });
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = reader.join();
+                return Err(BackendError::Failed(msg));
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = reader.join();
+                return Err(BackendError::Failed("serial open timed out".into()));
+            }
+        }
         Ok(LiveLink {
             tx,
             stop,
@@ -1700,15 +1729,20 @@ impl J2534RpcBackend {
     /// Note: native RFCOMM delivers RX on the main dispatch queue, so the host
     /// process must pump the main run loop (ISSUES I-017).
     fn direct_hw_link(&self) -> BackendResult<LiveLink> {
+        let mut last_rfcomm_err = None;
         #[cfg(target_os = "macos")]
         if !self.profile.bt_hints.is_empty() && std::env::var("VCIBRIDGE_PORT").is_err() {
             for mac in discover_macos_macs_for_profile(&self.profile) {
-                if let Ok(l) = LiveLink::open_rfcomm(&mac, self.spec.clone(), self.profile.bt_hints) {
-                    return Ok(l);
+                match LiveLink::open_rfcomm(&mac, self.spec.clone(), self.profile.bt_hints) {
+                    Ok(l) => return Ok(l),
+                    Err(e) => last_rfcomm_err = Some(e),
                 }
             }
         }
-        let path = port_path().ok_or(BackendError::NotConnected)?;
+        let path = match port_path() {
+            Some(p) => p,
+            None => return Err(last_rfcomm_err.unwrap_or(BackendError::NotConnected)),
+        };
         LiveLink::open(&path, self.spec.clone())
     }
 

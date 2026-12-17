@@ -66,14 +66,30 @@ pub struct Shared {
     pub busy: Option<String>,
     /// Incremented on every new long action or Cancel so stale replies are ignored.
     pub busy_gen: u64,
-    /// Last action error, shown until the next action.
+    /// Last action error, shown until dismissed or superseded by success.
     pub error: Option<String>,
+    /// Whether raw technical error text is expanded behind the `(i)` toggle.
+    pub error_details: bool,
+    /// Last POST action `(path, busy_msg)` so the UI can offer a Retry button.
+    pub last_post: Option<(String, Option<String>)>,
     /// Poll fast (flyout open) or slow (hidden).
     pub fast: bool,
     /// Poll now instead of waiting out the interval.
     pub poke: bool,
     /// We started a manager and are waiting for it to come up.
     pub starting_manager: Option<Instant>,
+}
+
+impl Shared {
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.error = Some(msg.into());
+        self.error_details = false;
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
+        self.error_details = false;
+    }
 }
 
 #[derive(Clone)]
@@ -107,6 +123,11 @@ impl Api {
                     match res.ok().and_then(|(c, b)| (c == 200).then_some(b)).and_then(|b| serde_json::from_str::<Value>(&b).ok()) {
                         Some(v) => {
                             fails = 0;
+                            // Clear stale errors once a connection succeeds.
+                            let connected = v.get("mode").and_then(Value::as_str).is_some_and(|m| m != "disconnected");
+                            if connected && v.get("status_banner").and_then(Value::as_str).unwrap_or("").is_empty() {
+                                sh.clear_error();
+                            }
                             sh.status = Some(v);
                             sh.reachable = true;
                             sh.starting_manager = None;
@@ -147,7 +168,8 @@ impl Api {
             if sh.busy.is_some() && busy.is_some() {
                 return; // one long action at a time
             }
-            sh.error = None;
+            sh.clear_error();
+            sh.last_post = Some((path.clone(), busy.map(str::to_string)));
             if let Some(msg) = busy {
                 sh.busy_gen = sh.busy_gen.wrapping_add(1);
                 sh.busy = Some(msg.to_string());
@@ -173,7 +195,7 @@ impl Api {
                     Ok((_, body)) => match serde_json::from_str::<Value>(&body) {
                         Ok(v) => {
                             if let Some(e) = v.get("error").and_then(Value::as_str) {
-                                sh.error = Some(e.to_string());
+                                sh.set_error(e);
                             }
                             if v.get("mode").is_some() {
                                 sh.status = Some(v);
@@ -181,9 +203,9 @@ impl Api {
                             }
                         }
                         Err(_) if body.trim() == "ok" => {}
-                        Err(_) => sh.error = Some(format!("unexpected reply: {}", body.chars().take(120).collect::<String>())),
+                        Err(_) => sh.set_error(format!("unexpected reply: {}", body.chars().take(120).collect::<String>())),
                     },
-                    Err(e) => sh.error = Some(format!("manager: {e}")),
+                    Err(e) => sh.set_error(format!("manager: {e}")),
                 }
                 sh.poke = true;
             }
@@ -199,7 +221,7 @@ impl Api {
             let mut sh = self.lock();
             sh.busy_gen = sh.busy_gen.wrapping_add(1);
             sh.busy = None;
-            sh.error = None;
+            sh.clear_error();
             sh.poke = true;
         }
         self.ctx.request_repaint();
@@ -209,14 +231,58 @@ impl Api {
         });
     }
 
+    /// Re-run the last POST action (e.g. from a Retry button on an error banner).
+    pub fn retry_last(&self) {
+        let last = self.lock().last_post.clone();
+        if let Some((path, busy)) = last {
+            self.post(path, busy.as_deref());
+        }
+    }
+
+    /// Clear the current error banner.
+    pub fn dismiss_error(&self) {
+        self.lock().clear_error();
+        self.ctx.request_repaint();
+    }
+
+    /// Toggle technical error details visibility.
+    pub fn toggle_error_details(&self) {
+        let mut sh = self.lock();
+        sh.error_details = !sh.error_details;
+        self.ctx.request_repaint();
+    }
+
+    /// Shut down the running manager and spawn a fresh one (e.g. after `bluetoothd` restarts).
+    pub fn restart_manager(&self) {
+        let api = self.clone();
+        {
+            let mut sh = self.lock();
+            sh.clear_error();
+            sh.busy = None;
+            sh.reachable = false;
+            sh.starting_manager = Some(Instant::now());
+            sh.poke = true;
+        }
+        self.ctx.request_repaint();
+        std::thread::spawn(move || {
+            let _ = request(&api.addr, "POST", "/api/shutdown", None, Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(400));
+            api.ensure_manager();
+            api.ctx.request_repaint();
+        });
+    }
+
     /// GET /api/options into `shared.options`.
     pub fn load_options(&self) {
         let api = self.clone();
         std::thread::spawn(move || {
-            if let Ok((200, body)) = request(&api.addr, "GET", "/api/options", None, Duration::from_secs(5)) {
-                if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    api.lock().options = Some(v);
-                }
+            match request(&api.addr, "GET", "/api/options", None, Duration::from_secs(5)) {
+                Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                    Ok(v) => api.lock().options = Some(v),
+                    Err(_) => api.lock().set_error("unexpected options reply from manager"),
+                },
+                Ok((code, _)) => api.lock().set_error(format!("failed to load options (HTTP {code})")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
             }
             api.ctx.request_repaint();
         });
@@ -226,15 +292,15 @@ impl Api {
     /// then reload them. Validation errors come back as `{"error": …}`.
     pub fn put_options(&self, path: String, body: Value) {
         let api = self.clone();
-        self.lock().error = None;
+        self.lock().clear_error();
         std::thread::spawn(move || {
             match request(&api.addr, "PUT", &path, Some(&body.to_string()), Duration::from_secs(10)) {
                 Ok((_, b)) => {
                     if let Some(e) = serde_json::from_str::<Value>(&b).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string)) {
-                        api.lock().error = Some(e);
+                        api.lock().set_error(e);
                     }
                 }
-                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
             }
             api.load_options();
             api.load_clients();
@@ -245,10 +311,13 @@ impl Api {
     pub fn load_clients(&self) {
         let api = self.clone();
         std::thread::spawn(move || {
-            if let Ok((200, body)) = request(&api.addr, "GET", "/api/clients", None, Duration::from_secs(5)) {
-                if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    api.lock().clients = Some(v);
-                }
+            match request(&api.addr, "GET", "/api/clients", None, Duration::from_secs(5)) {
+                Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                    Ok(v) => api.lock().clients = Some(v),
+                    Err(_) => api.lock().set_error("unexpected clients reply from manager"),
+                },
+                Ok((code, _)) => api.lock().set_error(format!("failed to load clients (HTTP {code})")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
             }
             api.ctx.request_repaint();
         });
@@ -257,7 +326,7 @@ impl Api {
     /// PUT /api/clients/<key> with `{"persona": id | null}`, then reload clients.
     pub fn set_client_persona(&self, key: String, persona: Option<String>) {
         let api = self.clone();
-        self.lock().error = None;
+        self.lock().clear_error();
         std::thread::spawn(move || {
             let path = format!("/api/clients/{}", enc(&key));
             let body = serde_json::json!({ "persona": persona }).to_string();
@@ -267,10 +336,10 @@ impl Api {
                         .ok()
                         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
                     {
-                        api.lock().error = Some(e);
+                        api.lock().set_error(e);
                     }
                 }
-                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
             }
             api.load_clients();
         });
@@ -282,7 +351,7 @@ impl Api {
         let api = self.clone();
         {
             let mut sh = self.lock();
-            sh.error = None;
+            sh.clear_error();
             if apply {
                 sh.client_notice = None;
             }
@@ -295,7 +364,7 @@ impl Api {
                     Ok(v) => {
                         let mut sh = api.lock();
                         if let Some(e) = v.get("error").and_then(Value::as_str) {
-                            sh.error = Some(e.to_string());
+                            sh.set_error(e.to_string());
                         } else {
                             if apply {
                                 let wrote_any = v
@@ -312,9 +381,9 @@ impl Api {
                             sh.client_config = Some(v);
                         }
                     }
-                    Err(_) => api.lock().error = Some("unexpected config reply".into()),
+                    Err(_) => api.lock().set_error("unexpected config reply"),
                 },
-                Err(e) => api.lock().error = Some(format!("manager: {e}")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
             }
             api.ctx.request_repaint();
         });
@@ -325,7 +394,7 @@ impl Api {
         let api = self.clone();
         {
             let mut sh = self.lock();
-            sh.error = None;
+            sh.clear_error();
             sh.client_notice = None;
         }
         std::thread::spawn(move || {
@@ -335,7 +404,7 @@ impl Api {
                     if let Ok(v) = serde_json::from_str::<Value>(&b) {
                         let mut sh = api.lock();
                         if let Some(e) = v.get("error").and_then(Value::as_str) {
-                            sh.error = Some(e.to_string());
+                            sh.set_error(e.to_string());
                         } else {
                             sh.client_notice = Some("Restored backup (.vcibridge.bak).".into());
                         }
@@ -350,9 +419,13 @@ impl Api {
     /// POST /api/profiles/reload to pick up local `profiles/*.json` overlays.
     pub fn reload_profiles(&self) {
         let api = self.clone();
-        self.lock().error = None;
+        self.lock().clear_error();
         std::thread::spawn(move || {
-            let _ = request(&api.addr, "POST", "/api/profiles/reload", Some("{}"), Duration::from_secs(10));
+            match request(&api.addr, "POST", "/api/profiles/reload", Some("{}"), Duration::from_secs(10)) {
+                Ok((200, _)) => {}
+                Ok((code, _)) => api.lock().set_error(format!("profile reload failed (HTTP {code})")),
+                Err(e) => api.lock().set_error(format!("manager: {e}")),
+            }
             api.load_clients();
         });
     }
@@ -366,7 +439,7 @@ impl Api {
         let exe = if cfg!(windows) { "vcibridge-manager.exe" } else { "vcibridge-manager" };
         let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(exe)));
         let Some(bin) = beside.filter(|p| p.exists()) else {
-            self.lock().error = Some(format!("{exe} not found next to the tray app"));
+            self.lock().set_error(format!("{exe} not found next to the tray app"));
             return;
         };
         let mut cmd = std::process::Command::new(bin);
@@ -382,7 +455,7 @@ impl Api {
                 sh.starting_manager = Some(Instant::now());
                 sh.poke = true;
             }
-            Err(e) => self.lock().error = Some(format!("could not start the manager: {e}")),
+            Err(e) => self.lock().set_error(format!("could not start the manager: {e}")),
         }
     }
 }

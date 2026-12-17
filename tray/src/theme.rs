@@ -219,6 +219,67 @@ pub fn back_button(ui: &mut Ui, text: &str) -> Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Subtle vector trashcan icon button (barely visible until hovered).
+pub fn trash_button(ui: &mut Ui) -> Response {
+    let size = Vec2::new(22.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hov = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+    let p = ui.painter();
+    if hov || down {
+        let bg = if down { ACTIVE_BG } else { HOVER };
+        p.rect(rect, 5.0, bg, Stroke::NONE, StrokeKind::Inside);
+    }
+    let col = if down {
+        RED
+    } else if hov {
+        TEXT
+    } else {
+        Color32::from_rgba_unmultiplied(MUTED.r(), MUTED.g(), MUTED.b(), 85)
+    };
+    let s = Stroke::new(1.25, col);
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    // Handle + lid
+    p.line_segment([Pos2::new(cx - 2.0, cy - 5.0), Pos2::new(cx + 2.0, cy - 5.0)], s);
+    p.line_segment([Pos2::new(cx - 4.8, cy - 3.2), Pos2::new(cx + 4.8, cy - 3.2)], s);
+    // Body
+    p.line_segment([Pos2::new(cx - 3.6, cy - 3.2), Pos2::new(cx - 2.8, cy + 4.8)], s);
+    p.line_segment([Pos2::new(cx + 3.6, cy - 3.2), Pos2::new(cx + 2.8, cy + 4.8)], s);
+    p.line_segment([Pos2::new(cx - 2.8, cy + 4.8), Pos2::new(cx + 2.8, cy + 4.8)], s);
+    // Inner ribs
+    p.line_segment([Pos2::new(cx - 1.2, cy - 1.2), Pos2::new(cx - 1.0, cy + 2.8)], s);
+    p.line_segment([Pos2::new(cx + 1.2, cy - 1.2), Pos2::new(cx + 1.0, cy + 2.8)], s);
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Dismiss")
+}
+
+/// Subtle vector `(i)` info icon button for toggling technical error details.
+pub fn info_button(ui: &mut Ui, active: bool) -> Response {
+    let size = Vec2::new(22.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hov = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+    let p = ui.painter();
+    if active || hov || down {
+        let bg = if down { ACTIVE_BG } else if active { SURFACE2 } else { HOVER };
+        p.rect(rect, 5.0, bg, Stroke::NONE, StrokeKind::Inside);
+    }
+    let col = if active {
+        BLUE_TEXT
+    } else if hov {
+        TEXT
+    } else {
+        Color32::from_rgba_unmultiplied(MUTED.r(), MUTED.g(), MUTED.b(), 110)
+    };
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    p.circle_stroke(Pos2::new(cx, cy), 6.2, Stroke::new(1.2, col));
+    p.circle_filled(Pos2::new(cx, cy - 2.6), 0.9, col);
+    p.line_segment([Pos2::new(cx, cy - 0.6), Pos2::new(cx, cy + 3.2)], Stroke::new(1.3, col));
+    let tip = if active { "Hide technical details" } else { "Show technical details" };
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
+}
+
 // ---------------------------------------------------------------- surfaces & rows
 
 /// Padded card surface for grouped controls or content.

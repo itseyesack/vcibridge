@@ -16,11 +16,46 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{BackendError, BackendResult, Decoder, Frame, WireSpec};
+
+static INITIAL_BLUETOOTHD_PID: OnceLock<Option<u32>> = OnceLock::new();
+
+/// Query the current `bluetoothd` PID on macOS.
+fn current_bluetoothd_pid() -> Option<u32> {
+    let out = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", "bluetoothd"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.trim().parse::<u32>().ok())
+}
+
+/// Record the `bluetoothd` PID at process startup so later RFCOMM failures can
+/// detect when `bluetoothd` restarted underneath a long-running daemon.
+pub fn init_bluetoothd_baseline() {
+    let _ = INITIAL_BLUETOOTHD_PID.get_or_init(current_bluetoothd_pid);
+}
+
+/// True if `bluetoothd` has restarted since `init_bluetoothd_baseline()` (or the
+/// first RFCOMM open) ran. When true, macOS `IOBluetooth` holds stale XPC state
+/// in this process and only a fresh process can reconnect.
+pub fn bluetoothd_restarted() -> bool {
+    let initial = *INITIAL_BLUETOOTHD_PID.get_or_init(current_bluetoothd_pid);
+    match (initial, current_bluetoothd_pid()) {
+        (Some(old), Some(now)) => old != now,
+        _ => false,
+    }
+}
 
 const SPP_CHANNEL: u16 = 1;
 // No keepalive here: the transport only moves bytes. The device closes an
@@ -448,10 +483,11 @@ pub fn open(
     hints: &[&str],
     spec: WireSpec,
 ) -> BackendResult<RfcommLink> {
+    init_bluetoothd_baseline();
     let rx: Arc<Mutex<VecDeque<Frame>>> = Arc::new(Mutex::new(VecDeque::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), i32>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let hints: Vec<String> = hints.iter().map(|s| s.to_string()).collect();
     let frames = rx.clone();
     let stop2 = stop.clone();
@@ -460,24 +496,25 @@ pub fn open(
         reader_main(mac, tty, &hints, spec, frames, write_rx, &stop2, ready_tx);
         unsafe { objc_autoreleasePoolPop(pool) };
     });
-    match ready_rx
-        .recv_timeout(Duration::from_secs(15))
-        .map_err(|_| BackendError::NotConnected)?
-    {
-        Ok(()) => Ok(RfcommLink {
+    match ready_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(())) => Ok(RfcommLink {
             tx,
             stop,
             reader: Some(reader),
             rx,
         }),
-        Err(code) => {
+        Ok(Err(msg)) => {
             let _ = reader.join();
-            Err(BackendError::Failed(match code {
-                -1 => "no matching paired Bluetooth device (pair the adapter first)".into(),
-                -2 => "SDP/baseband connect failed".into(),
-                -3 => "delegate class registration failed".into(),
-                other => format!("RFCOMM channel open failed: IOReturn {other:#010x}"),
-            }))
+            Err(BackendError::Failed(msg))
+        }
+        Err(RecvTimeoutError::Timeout) => Err(BackendError::Failed(
+            "RFCOMM open timed out after 15 s waiting for macOS Bluetooth".into(),
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
+            Err(BackendError::Failed(
+                "RFCOMM reader thread exited before opening".into(),
+            ))
         }
     }
 }
@@ -491,7 +528,7 @@ fn reader_main(
     frames: Arc<Mutex<VecDeque<Frame>>>,
     write_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     stop: &AtomicBool,
-    ready_tx: std::sync::mpsc::Sender<Result<(), i32>>,
+    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     unsafe {
         // Give this thread's run loop a source so CFRunLoopRunInMode blocks
@@ -501,7 +538,10 @@ fn reader_main(
         let device = match find_device(mac.as_deref(), &hint_refs) {
             Some(d) => d,
             None => {
-                let _ = ready_tx.send(Err(-1));
+                let target = mac.as_deref().unwrap_or("paired adapter");
+                let _ = ready_tx.send(Err(format!(
+                    "no matching paired Bluetooth device for {target} (pair the adapter first)"
+                )));
                 return;
             }
         };
@@ -543,7 +583,10 @@ fn reader_main(
             "isConnected before SDP: {}",
             msg0::<i8>(device, sel_is_connected()) != 0
         ));
-        let _: () = msg1(device, sel_perform_sdp(), std::ptr::null_mut::<c_void>());
+        let sdp_status: i32 = msg1(device, sel_perform_sdp(), std::ptr::null_mut::<c_void>());
+        if sdp_status != 0 {
+            say(format!("performSDPQuery returned IOReturn {sdp_status:#010x}"));
+        }
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             if stop.load(Ordering::SeqCst) {
@@ -556,8 +599,16 @@ fn reader_main(
         }
         if msg0::<i8>(device, sel_is_connected()) == 0 {
             let class_of: i32 = msg0(device, sel_class_of_device());
-            say(format!("classOfDevice=0x{class_of:x}"));
-            let _ = ready_tx.send(Err(-2));
+            say(format!("classOfDevice=0x{class_of:x}, sdp_status={sdp_status:#010x}"));
+            let msg = if bluetoothd_restarted() {
+                "macOS Bluetooth daemon (bluetoothd) restarted — restart the manager to reconnect"
+                    .to_string()
+            } else {
+                format!(
+                    "SDP/baseband connect failed (adapter may be off, out of range, or busy; sdp={sdp_status:#x}, cod=0x{class_of:x})"
+                )
+            };
+            let _ = ready_tx.send(Err(msg));
             return;
         }
         say("baseband link up".into());
@@ -566,7 +617,7 @@ fn reader_main(
 
         let cls = delegate_class();
         if cls.is_null() {
-            let _ = ready_tx.send(Err(-3));
+            let _ = ready_tx.send(Err("delegate class registration failed".into()));
             return;
         }
         let delegate: *mut c_void = msg0(cls, sel_alloc());
@@ -586,7 +637,9 @@ fn reader_main(
         );
         if status != 0 || channel.is_null() {
             say(format!("openRFCOMMChannelSync -> 0x{status:x}, channel null={}", channel.is_null()));
-            let _ = ready_tx.send(Err(status));
+            let _ = ready_tx.send(Err(format!(
+                "RFCOMM channel open failed: IOReturn {status:#010x}"
+            )));
             return;
         }
         say("rfcomm channel 1 open".into());
@@ -613,6 +666,10 @@ fn reader_main(
                     // writeSync:length: takes NSUInteger for length.
                     let r: i32 = msg2(channel, sel_write_sync(), frame.as_ptr().add(off), n);
                     if r != 0 {
+                        say(format!("writeSync:length: failed: IOReturn {r:#010x}"));
+                        crate::trace::log(format_args!(
+                            "[rfcomm] writeSync:length: failed: IOReturn {r:#010x}"
+                        ));
                         stop.store(true, Ordering::SeqCst);
                         break;
                     }
